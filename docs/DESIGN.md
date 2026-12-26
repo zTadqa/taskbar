@@ -58,6 +58,9 @@ gradient stops and the same faint copies of the shape just below it. The light d
 so it cannot run down the sides. Fields and troughs have only shade at the top. The accent shows through at two strengths,
 with the ink chosen for the colour over the panel and wallpaper. Only the islands take the optional rim.
 
+Dark glass is a lighter colour with more body, not a thinner black: it lifts a dark wallpaper and stays as it was over a white
+window. White lettering keeps 4.5:1 over anything dark and 3.6:1 over pure white; the tests in `shapes/src/color.rs` hold it there.
+
 ## Movement
 
 `motion` describes springs by angular frequency and damping, and keeps an exact model of each one that runs. When a movement is

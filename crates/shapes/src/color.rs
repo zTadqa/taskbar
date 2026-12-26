@@ -156,30 +156,42 @@ impl Palette {
         let (h, s, _) = accent.hsl();
         let strength = strength.clamp(0.3, 0.95);
         if dark {
-            let base = Color::from_hsl(h, 0.16, 0.075);
-            let deep = Color::from_hsl(h, 0.20, 0.055);
-            // Leave room for a bright wallpaper to show through under white lettering.
-            let mut light = 0.72;
-            while Color::from_hsl(h, s, light).luminance() > 0.28 {
-                light -= 0.02;
+            // Lighter and with more body than black glass: bright over a dark wallpaper, and no paler
+            // over a white window, where the white lettering needs it.
+            // Greens and yellows are brighter than their lightness says.
+            let mut l = 0.26;
+            while Color::from_hsl(h, 0.18, l).luminance() > 0.050 {
+                l -= 0.005;
             }
-            let top = Color::from_hsl(h, s, light);
+            let base = Color::from_hsl(h, 0.18, l);
+            let deep = Color::from_hsl(h, 0.20, l - 0.045);
+            // Small signs in the accent lie right on this glass.
+            let mut accent = accent;
+            while accent.contrast(base) < 3.8 {
+                accent = accent.mix(Color::WHITE, 0.06);
+            }
+            // A dull accent looks like dirt in glass; a grey one stays grey.
+            let s = if s < 0.08 { s } else { s.max(0.4) };
+            let mut light = 0.72;
+            while Color::from_hsl(h, s, light).luminance() > 0.29 {
+                light -= 0.01;
+            }
             Self {
                 dark,
                 text: rgb(0xf6f6f8),
-                dim: Color::WHITE.alpha(0.66),
-                faint: Color::WHITE.alpha(0.42),
-                card: Color::WHITE.alpha(0.065),
-                track: Color::WHITE.alpha(0.12),
+                dim: Color::WHITE.alpha(0.76),
+                faint: Color::WHITE.alpha(0.54),
+                card: Color::WHITE.alpha(0.09),
+                track: Color::WHITE.alpha(0.17),
                 well: Color::WHITE.alpha(0.065),
                 raised: Color::WHITE.alpha(0.17),
                 glow: Color::WHITE.alpha(0.065),
                 line: Color::WHITE.alpha(0.09),
                 accent,
                 on_accent: Color::WHITE,
-                control: (top.alpha(0.52), Color::from_hsl(h, s * 0.8, light - 0.10).alpha(0.36)),
-                tint: (base.alpha(strength), deep.alpha((strength + 0.08).min(0.97))),
-                bar: (base.alpha(strength), deep.alpha((strength + 0.08).min(0.97))),
+                control: (Color::from_hsl(h, s, light).alpha(0.68), Color::from_hsl(h, s, light - 0.05).alpha(0.54)),
+                tint: (base.alpha((strength + 0.12).min(0.95)), deep.alpha((strength + 0.14).min(0.97))),
+                bar: (base.alpha((strength + 0.12).min(0.95)), deep.alpha((strength + 0.14).min(0.97))),
                 sheen: 0.0,
                 solid: Color::from_hsl(h, 0.10, 0.09),
                 rim: Color::WHITE.alpha(0.16),
@@ -226,7 +238,7 @@ impl Palette {
     pub fn glossy(mut self, behind: f32) -> Self {
         let away = if self.dark { behind } else { 1.0 - behind };
         let t = ((away - 0.18) / 0.42).clamp(0.0, 1.0);
-        let k = 0.55 + 0.45 * t * t * (3.0 - 2.0 * t);
+        let k = 0.52 + 0.48 * t * t * (3.0 - 2.0 * t);
         self.bar = (self.tint.0.alpha(self.tint.0.a * k), self.tint.1.alpha(self.tint.1.a * k));
         self.sheen = if self.dark { 0.42 } else { 0.9 };
         self
@@ -279,13 +291,22 @@ mod tests {
             for dark in [true, false] {
                 let p = Palette::new(dark, vivid(Color::from_hsl(h as f32, 0.9, 0.4)), 0.62);
                 assert!(p.text.contrast(p.solid) > 7.0);
+                assert!(p.accent.contrast(p.tint.0) >= 3.8);
                 for wall in [Color::BLACK, Color::WHITE] {
                     let over = |a: Color, b: Color| b.mix(a, a.a);
                     let panel = over(p.tint.0, wall);
-                    let shade = rgb(0x040a14).alpha(if dark { 0.22 } else { 0.10 });
+                    let shade = rgb(0x040a14).alpha(if dark { 0.14 } else { 0.10 });
+                    // The user asked for brighter glass. Over a pure white window white lettering gives up
+                    // a little for it, over anything darker nothing.
+                    let least = if dark && wall == Color::WHITE { 3.6 } else { 4.5 };
+                    if dark {
+                        // Halfway down a plain tile, where its label is.
+                        let tile = over(Color::WHITE.alpha(0.195), over(shade, panel));
+                        assert!(p.text.contrast(tile) >= least, "tile, hue {h}: {}", p.text.contrast(tile));
+                    }
                     for stop in [p.control.0, p.control.1] {
                         let face = over(stop, over(shade, panel));
-                        assert!(p.on_accent.contrast(face) >= 4.5, "hue {h} dark {dark}: {}", p.on_accent.contrast(face));
+                        assert!(p.on_accent.contrast(face) >= least, "hue {h} dark {dark}: {}", p.on_accent.contrast(face));
                     }
                 }
             }

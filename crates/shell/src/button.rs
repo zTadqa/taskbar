@@ -16,6 +16,7 @@ use std::time::Instant;
 use windows::core::Result;
 
 const RADIUS: f32 = 7.0;
+const LONG: f32 = WIDTH - 20.0;
 
 // The far corners are beyond the screen until the button goes up with the bar.
 fn place(st: &State, ctx: Ctx, b: Button) -> Rect {
@@ -26,7 +27,7 @@ fn place(st: &State, ctx: Ctx, b: Button) -> Rect {
     };
     let extra = if b == Button::Up { 0.0 } else { RADIUS };
     let y = if st.cfg.bar.edge == Edge::Bottom { ctx.h - depth - 11.0 } else { depth - extra };
-    rect(ctx.w / 2.0 - 32.0, y, 64.0, 11.0 + extra)
+    rect((ctx.w - LONG) / 2.0, y, LONG, 11.0 + extra)
 }
 
 pub fn target(st: &State, ctx: Ctx, b: Button) -> Rect {
@@ -71,7 +72,7 @@ impl Handle {
         glass.set_anchor(0.0, if st.cfg.bar.edge == Edge::Top { 1.0 } else { 0.0 })?;
         let holder = gfx.compositor.CreateContainerVisual()?;
         let arrow = gfx.layer()?;
-        holder.SetSize(windows_numerics::Vector2 { X: 64.0 * k, Y: 11.0 * k })?;
+        holder.SetSize(windows_numerics::Vector2 { X: LONG * k, Y: 11.0 * k })?;
         holder.Children()?.InsertAtTop(&arrow.visual)?;
         glass.pin(&holder)?;
         glass.content.Children()?.InsertAtTop(&holder)?;
@@ -91,7 +92,7 @@ impl Handle {
             return Ok(());
         }
         self.glass.tint(&palette(st, ready), true)?;
-        self.arrow.paint(64.0, 11.0, k, |p| arrow(p, st, b == Button::Up, p.area()))?;
+        self.arrow.paint(LONG, 11.0, k, |p| arrow(p, st, b == Button::Up, p.area()))?;
         let now = Instant::now();
         let down = (b == Button::Up) == (st.cfg.bar.edge == Edge::Bottom);
         let glyph = Kind::Glyph(if down { g::DOWN } else { g::UP });

@@ -5,6 +5,8 @@ those who use Smooth: what they will notice, in plain words.
 
 ## Unreleased
 
+- The button that calls the bar back is almost twice as long, easier to hit with a trackpad.
+- Dark glass is brighter and easier to read, closer to clear liquid glass.
 - Icons now move gently when you point at them and play their full movement when you click or use the keyboard.
 - Quick settings takes less room, icons sit in the middle and coloured controls look like gently raised glass.
 - The bar can hide under windows: rest the pointer at the middle of the edge and click the small button to bring it back.

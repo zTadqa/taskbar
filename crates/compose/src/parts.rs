@@ -166,11 +166,11 @@ impl Plate {
                 let stops = [(0.0, night.alpha(if c.dark { 0.51 } else { 0.24 })), (inset * 0.4, night.alpha(base.a * 1.35)), (inset, base), (1.0, base)];
                 return Self { r, radius, stops, shade: 0.0 };
             }
-            Finish::Plain if c.dark => (white.alpha(0.17), white.alpha(0.06)),
+            Finish::Plain if c.dark => (white.alpha(0.26), white.alpha(0.13)),
             Finish::Plain => (white.alpha(0.64), white.alpha(0.33)),
             Finish::Tint => c.control,
-            Finish::Soft => (c.control.0.alpha(0.36), c.control.1.alpha(0.20)),
-            Finish::Wash(col) if c.dark => (col.alpha(0.21), col.alpha(0.13)),
+            Finish::Soft => (c.control.0.alpha(0.46), c.control.1.alpha(0.32)),
+            Finish::Wash(col) if c.dark => (col.alpha(0.26), col.alpha(0.16)),
             Finish::Wash(col) => (col.mix(white, 0.25).alpha(0.30), col.alpha(0.13)),
             Finish::Colour(col) => (col.mix(white, 0.22).alpha(col.a * 0.95), col.alpha(col.a * 0.85)),
         };
@@ -179,7 +179,7 @@ impl Plate {
             base.mix(ink, a / alpha).alpha(alpha)
         };
         let stops = [(0.0, over(white, 0.20, top)), (edge, top), (1.0 - edge, bottom), (1.0, over(Color::BLACK, 0.14, bottom))];
-        Self { r, radius, stops, shade: if c.dark { 0.24 } else { 0.10 } }
+        Self { r, radius, stops, shade: if c.dark { 0.15 } else { 0.10 } }
     }
     // Faint copies of the same shape, closer together near the foot. No blur or extra surface.
     fn shadow(&self) -> impl Iterator<Item = (f32, Color)> {

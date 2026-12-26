@@ -11,7 +11,8 @@ pub enum Button {
     Up,
 }
 
-pub const WIDTH: f32 = 83.0;
+/// Long, so that a finger on a trackpad need not aim; the edge beyond it stays with the app.
+pub const WIDTH: f32 = 140.0;
 pub const HEIGHT: f32 = 14.0;
 const REST: Duration = Duration::from_millis(150);
 
@@ -29,7 +30,7 @@ impl Button {
         }
         let inside = |w, h| x.abs() < w * 0.5 && y >= 0.0 && y < h;
         let hit = inside(WIDTH, HEIGHT);
-        if !inside(109.0, 21.0) || self == Away && !inside(91.0, 10.0) {
+        if !inside(WIDTH + 26.0, 21.0) || self == Away && !inside(WIDTH + 8.0, 10.0) {
             return Away;
         }
         if !hit {
@@ -72,19 +73,19 @@ mod tests {
     #[test]
     fn a_wider_way_out_and_a_smaller_target() {
         let t = Instant::now();
-        assert_eq!(Away.track(46.0, 0.0, false, t), Away);
+        assert_eq!(Away.track(75.0, 0.0, false, t), Away);
         assert_eq!(Away.track(0.0, 10.0, false, t), Away);
-        let near = Away.track(-45.0, 9.0, false, t);
+        let near = Away.track(-73.0, 9.0, false, t);
         assert_eq!(near, Near(None));
-        assert_eq!(near.track(54.0, 20.0, false, t), near);
-        assert_eq!(near.track(55.0, 0.0, false, t), Away);
+        assert_eq!(near.track(82.0, 20.0, false, t), near);
+        assert_eq!(near.track(84.0, 0.0, false, t), Away);
         assert_eq!(near.track(0.0, 21.0, false, t), Away);
         assert_eq!(near.track(0.0, -1.0, false, t), Away);
-        let rest = near.track(41.0, 13.0, false, t);
+        let rest = near.track(69.0, 13.0, false, t);
         assert_eq!(rest.arm(t + REST - Duration::from_millis(1)), rest);
         assert_eq!(rest.arm(t + REST), Armed);
         assert_eq!(rest.track(0.0, 14.0, false, t).arm(t + REST), near);
-        assert_eq!(Armed.track(42.0, 0.0, false, t), near);
+        assert_eq!(Armed.track(71.0, 0.0, false, t), near);
     }
 
     #[test]
@@ -96,7 +97,7 @@ mod tests {
                 b = b.track(0.0, 2.0, down, t).arm(t + REST).click();
                 assert_eq!(b, Dead);
             }
-            assert_eq!(b.track(60.0, 2.0, false, t).track(0.0, 2.0, false, t).arm(t + REST), Armed);
+            assert_eq!(b.track(90.0, 2.0, false, t).track(0.0, 2.0, false, t).arm(t + REST), Armed);
         }
     }
 
