@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.6.2
+
+- Much less work at rest. Smooth asked Windows for all its notifications every 1.5 seconds; now only after one has come or gone. With 50 of
+  them waiting that took 2 % of a processor core, and now nothing that can be measured.
+- The program file is a tenth smaller.
+
 ## 0.6.1
 
 - `Smooth-Setup.exe`: open it and Smooth is installed, with the settings of this version, and starts with Windows.
