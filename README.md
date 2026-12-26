@@ -127,6 +127,7 @@ Visual Studio C++ build tools, and run `cargo build --release`; the program is t
 
 `--quit` ends it, and `--uninstall` (or *Installed apps* in Windows) removes it. Settings, to-dos and the rest live in
 `%LOCALAPPDATA%\Smooth`; `config.toml` can be edited by hand.
+To let an app notify you only from some places, name them there: `[alerts.only]`, then `"com.squirrel.Discord.Discord" = ["Name of the server"]`.
 
 Needs Windows 11 on x64. So far it has run on one build of Windows, 26300.
 

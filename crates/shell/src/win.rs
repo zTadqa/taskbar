@@ -279,6 +279,9 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         let input = CreateWindowExW(common, CLASS, &HSTRING::from(smooth_core::APP), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None).inspect_err(|_| destroy(id(show)))?;
         SetWindowRgn(input, Some(CreateRectRgn(0, 0, 0, 0)), false);
         for h in [show, input] {
+            // They cover the screen but are no full-screen app. Without this Windows calls the user busy all day,
+            // and programs that ask first, like Discord, never show a notification.
+            let _ = SetPropW(h, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
             let on = BOOL(1);
             use windows::Win32::Graphics::Dwm::*;
             let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
@@ -315,6 +318,7 @@ pub fn raise(h: isize) {
 }
 pub fn destroy(h: isize) {
     unsafe {
+        let _ = RemovePropW(hwnd(h), w!("NonRudeHWND"));
         let _ = DestroyWindow(hwnd(h));
     }
 }

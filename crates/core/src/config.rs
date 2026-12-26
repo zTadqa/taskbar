@@ -275,6 +275,9 @@ pub struct Alerts {
     /// Screenshots wait in the pill for a moment, to be dragged somewhere.
     pub shots: bool,
     pub muted: Vec<String>,
+    /// By sender: words of which one has to be in the title before it appears, such as the name of a server.
+    /// Everything else still waits in the list.
+    pub only: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -388,7 +391,14 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { do_not_disturb: false, place: NotePlace::Corner, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
+        Self { do_not_disturb: false, place: NotePlace::Corner, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![], only: BTreeMap::new() }
+    }
+}
+impl Alerts {
+    /// Whether a new one from this sender may appear.
+    pub fn shows(&self, sender: &str, title: &str) -> bool {
+        let title = title.to_lowercase();
+        !self.muted.iter().any(|m| m == sender) && self.only.get(sender).is_none_or(|w| w.iter().any(|w| title.contains(&w.to_lowercase())))
     }
 }
 impl Games {
@@ -512,6 +522,17 @@ mod tests {
         assert_eq!(Config::parse("[bar]").bar.hide, Hide::Never);
         assert_eq!(Config::parse("[bar]\nhide = 'covered'").bar.hide, Hide::Covered);
         assert_eq!(Config::parse("[bar]\nhide = 'button'").bar.hide, Hide::Button);
+    }
+
+    #[test]
+    fn a_sender_can_be_kept_to_one_place() {
+        let c = Config::parse("[alerts]\nmuted = ['b']\n[alerts.only]\nchat = ['Quán Bay']");
+        let c = Config::parse(&toml::to_string_pretty(&c).unwrap()).alerts;
+        assert!(c.shows("chat", "\u{2068}Ada\u{2069} (\u{2068}#general\u{2069}, \u{2068}QUÁN bay\u{2069})"));
+        assert!(!c.shows("chat", "Ada (#general, Elsewhere)"));
+        assert!(!c.shows("chat", "Ada"));
+        assert!(c.shows("a", "Ada"));
+        assert!(!c.shows("b", "Quán Bay"));
     }
 
     #[test]

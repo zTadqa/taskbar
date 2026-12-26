@@ -5,6 +5,8 @@ those who use Smooth: what they will notice, in plain words.
 
 ## Unreleased
 
+- Discord and other programs that keep quiet during full-screen apps show their notifications again. Smooth no longer looks like one.
+- Notifications of an app can be kept to some senders or places: `[alerts.only]` in `config.toml`, see the README.
 - The button that calls the bar back is almost twice as long, easier to hit with a trackpad.
 - Dark glass is brighter and easier to read, closer to clear liquid glass.
 - Panels open, close and follow the pointer without hitches, also while other programs keep the computer busy. On battery saver, over
