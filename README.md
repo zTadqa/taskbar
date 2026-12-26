@@ -114,7 +114,16 @@ Replacing a part of the system is only acceptable if it can never leave you with
 
 ## Getting it
 
-Download `smooth.exe` from the [latest release](https://github.com/zTadqa/taskbar/releases/latest). It is one file:
+**With the settings of this version**, the way its maker uses it. Run this in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/zTadqa/taskbar/main/install.ps1 | iex
+```
+
+It installs the latest release and starts it. Settings from an earlier Smooth are replaced and kept beside the new ones as
+`config.before-<time>.toml`. If an AI assistant installs it for you, [AGENTS.md](AGENTS.md) tells it to do the same.
+
+**Only the program**, for example to update and keep your own settings: download `smooth.exe` from the [latest release](https://github.com/zTadqa/taskbar/releases/latest). It is one file:
 
 ```
 smooth.exe --try        beside the Windows taskbar, no keys taken
@@ -129,8 +138,8 @@ Visual Studio C++ build tools, and run `cargo build --release`; the program is t
 `%LOCALAPPDATA%\Smooth`; `config.toml` can be edited by hand.
 
 A computer without settings starts with the ones in [`default.toml`](crates/core/src/default.toml), the way the maker of this version
-uses it. Pinned apps that are not installed are left out. Settings from before stay as they are: to start over, quit Smooth and
-delete `config.toml`.
+uses it. Pinned apps that are not installed are left out. `smooth.exe --install` leaves settings from before as they are; the
+command above starts over.
 
 *Settings → Notifications → Discord filter* lets only the servers you choose notify you, if you like even while Discord is on Do Not
 Disturb. For that Smooth reads the messages Discord keeps on this PC, and sends nothing anywhere.
