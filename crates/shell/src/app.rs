@@ -663,7 +663,7 @@ impl App {
                     self.look_around();
                 }
             }
-            Tick::Button => self.edge_button(false, false),
+            Tick::Button => self.edge_button(false),
             Tick::Hop => self.hop(),
             Tick::Switcher => self.open_switcher(),
             Tick::Apps => {
@@ -935,12 +935,6 @@ impl App {
             return;
         }
         if self.st.active != h {
-            // Whoever went to another app is done with the bar.
-            for n in 0..self.screens.len() {
-                if self.screens[n].button == Some(Button::Up) {
-                    self.put_button(n, Button::Away);
-                }
-            }
             self.screen_time();
             self.st.active = h;
             self.st.attention.remove(&h);
@@ -1282,9 +1276,10 @@ impl App {
         }
     }
     fn build(&mut self) -> Result<()> {
-        self.screens.clear();
-        for m in self.monitors() {
-            self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
+        let called: Vec<bool> = self.screens.drain(..).map(|s| s.called).collect();
+        for (n, m) in self.monitors().iter().enumerate() {
+            self.screens.push(Overlay::new(&self.gfx, &self.st, m)?);
+            self.screens[n].called = called.get(n) == Some(&true);
         }
         for s in &self.screens {
             crate::drop::accept(s.input);
@@ -1504,10 +1499,11 @@ impl App {
             };
             self.screens.iter().map(on).collect()
         } else {
+            self.screens.iter_mut().for_each(|s| s.called = false);
             vec![false; self.screens.len()]
         };
         for (s, on) in self.screens.iter_mut().zip(wanted) {
-            let b = on.then(|| s.button.unwrap_or_default());
+            let b = on.then(|| Button::back(s.button, s.called));
             s.game = game;
             if s.button != b {
                 s.button = b;
@@ -1543,22 +1539,18 @@ impl App {
         self.watch_edge();
     }
     /// The pointer moved near the button or a mouse button went down, most often over somebody else's window.
-    pub fn edge_button(&mut self, down: bool, ours: bool) {
+    /// A bar that was called stays, whatever is clicked, until its own button sends it away.
+    pub fn edge_button(&mut self, down: bool) {
         let now = Instant::now();
         let held = down || win::mouse_held();
-        let busy = self.shown.panel.is_some() || self.shown.menu.is_some() || self.tray_menu.is_some() || !matches!(self.grab, crate::input::Grab::None);
         self.cancel(Tick::Button);
         for n in 0..self.screens.len() {
             let s = &self.screens[n];
-            let Some(was) = s.button else { continue };
-            let b = if was == Button::Up {
-                if down && !ours { was.outside(busy) } else { was }
-            } else {
-                // The last line of the screen is one away from the bottom, and the first one none from the top.
-                let line = (self.st.cfg.bar.edge == Edge::Bottom) as i32;
-                let at = self.along(s).zip(self.depth(s)).map_or((0.0, -1.0), |(x, d)| (x - s.ctx.w / 2.0, (d - line) as f32 / s.scale));
-                was.track(at.0, at.1, held, now).arm(now)
-            };
+            let Some(was) = s.button.filter(|b| *b != Button::Up) else { continue };
+            // The last line of the screen is one away from the bottom, and the first one none from the top.
+            let line = (self.st.cfg.bar.edge == Edge::Bottom) as i32;
+            let at = self.along(s).zip(self.depth(s)).map_or((0.0, -1.0), |(x, d)| (x - s.ctx.w / 2.0, (d - line) as f32 / s.scale));
+            let b = was.track(at.0, at.1, held, now).arm(now);
             if let Button::Near(Some(t)) = b {
                 self.at(Tick::Button, t);
             }
@@ -1568,6 +1560,7 @@ impl App {
     pub fn put_button(&mut self, n: usize, b: Button) {
         if self.screens[n].button != Some(b) {
             self.screens[n].button = Some(b);
+            self.screens[n].called = b == Button::Up;
             self.screens[n].button_hot = false;
             self.dirty |= topic::BUTTON;
             self.watch_edge();
@@ -1575,7 +1568,7 @@ impl App {
     }
     /// Hear about the mouse only while there is a button to call, and until then only about that place.
     fn watch_edge(&mut self) {
-        let on = self.visible && !self.game && !self.run.hands_off && self.screens.iter().any(|s| s.button.is_some());
+        let on = self.visible && !self.game && !self.run.hands_off && self.screens.iter().any(|s| s.button.is_some_and(|b| b != Button::Up));
         if on != self.watching && win::watch_mouse(self.host, on) {
             self.watching = on;
         }

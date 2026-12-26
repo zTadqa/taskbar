@@ -7,7 +7,8 @@ those who use Smooth: what they will notice, in plain words.
 
 - Icons now move gently when you point at them and play their full movement when you click or use the keyboard.
 - Quick settings takes less room, icons sit in the middle and coloured controls look like gently raised glass.
-- The bar can hide under windows: rest the pointer at the middle of the edge and click the small button to bring it back. Turn on
+- The bar can hide under windows: rest the pointer at the middle of the edge and click the small button to bring it back.
+  It then stays, whatever you click or open, until you click the button above it. Turn on
   "Hide under windows" in Settings → Bar. Games never see the button; add your own under Settings → General.
 - Days in the calendar sit in the middle of their highlight.
 - Alt+Tab and Win+Tab show the chosen window larger, without a frame. Previews above the bar lose their pale edges too.

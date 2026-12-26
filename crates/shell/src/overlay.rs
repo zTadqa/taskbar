@@ -180,6 +180,8 @@ pub struct Overlay {
     pub side: Side,
     pub button: Option<Button>,
     pub button_hot: bool,
+    /// Its button brought the bar back and has not sent it away since, not even while nothing covered it.
+    pub called: bool,
     pub game: bool,
     handle: Option<Handle>,
     /// The pill is out without the others, so it takes the middle of the screen.
@@ -246,6 +248,7 @@ impl Overlay {
             side: Side::Here,
             button: None,
             button_hot: false,
+            called: false,
             game: false,
             handle: None,
             alone: false,

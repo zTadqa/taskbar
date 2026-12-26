@@ -65,7 +65,7 @@ impl App {
     pub fn input(&mut self, e: Ev) {
         match e {
             Ev::Move(h, x, y) => self.moved(h, x, y),
-            Ev::Mouse(down, ours) => self.edge_button(down, ours),
+            Ev::Mouse(down) => self.edge_button(down),
             Ev::Leave(h) => {
                 self.warm_button(h, None);
                 // Automatic checks only pretend to have a pointer, so Windows says it is not here.

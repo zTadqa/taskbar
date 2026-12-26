@@ -216,6 +216,7 @@ With `hide = "button"` nothing of ours lies at the edge, not even an invisible s
 `smooth_core::button` decides, and the pointer is followed by a copy of raw mouse input (`win::watch_mouse`), asked for only while a
 window covers the bar and no game does. Each move costs a look at where the pointer is; only near the button does it wake anything.
 The input window gets the place of the button after the pointer has rested there for 150 ms, so earlier clicks never pass through us.
+A bar that was called back stays until its button is clicked again (`Overlay::called`), also when nothing covered it or a game hid it in between.
 A second copy of the program (`--strip`, gone at once) says where the strip is: Windows hands the rectangle over in shared memory, but only
 between two processes, and the first `Shell_TrayWnd` it finds is our own.
 

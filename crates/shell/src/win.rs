@@ -26,8 +26,8 @@ pub enum Button {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
     Move(isize, i32, i32),
-    /// The mouse over any window, see `watch_mouse`: whether a button went down, and whether on us.
-    Mouse(bool, bool),
+    /// The mouse over any window, see `watch_mouse`: whether a button went down.
+    Mouse(bool),
     Leave(isize),
     Press(isize, Button, i32, i32),
     Release(isize, Button, i32, i32),
@@ -135,8 +135,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let down = mouse_down(l);
                 let (x, y) = smooth_platform::util::cursor();
                 if down || NEAR.with_borrow(|n| n.as_ref().is_none_or(|v| v.iter().any(|r| r.contains(x as f32, y as f32)))) {
-                    let ours = down && GetWindowThreadProcessId(WindowFromPoint(POINT { x, y }), None) == GetCurrentThreadId();
-                    push(Ev::Mouse(down, ours));
+                    push(Ev::Mouse(down));
                 }
                 // Windows cleans up after it.
                 return DefWindowProcW(h, m, w, l);

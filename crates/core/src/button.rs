@@ -59,8 +59,9 @@ impl Button {
         }
     }
 
-    pub fn outside(self, busy: bool) -> Self {
-        if self == Self::Up && !busy { Self::Away } else { self }
+    /// The button on a screen that wants one. `called`: the bar was brought back there and not sent away since.
+    pub fn back(was: Option<Self>, called: bool) -> Self {
+        was.unwrap_or(if called { Self::Up } else { Self::Away })
     }
 }
 
@@ -100,11 +101,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_click_dismisses_an_open_bar_and_panels_go_first() {
-        let b = Armed.click().track(200.0, 400.0, false, Instant::now());
-        assert_eq!(b, Up);
-        assert_eq!(b.outside(true), Up);
-        assert_eq!(b.outside(false), Away);
+    fn only_its_own_button_sends_the_bar_away() {
+        let b = Armed.click();
+        for held in [false, true] {
+            assert_eq!(b.track(200.0, 400.0, held, Instant::now()), Up);
+        }
+        // Nothing covered it for a while, or a game did.
+        assert_eq!(Button::back(None, true), Up);
+        assert_eq!(Button::back(None, false), Away);
+        assert_eq!(Button::back(Some(Armed), false), Armed);
         assert_eq!(b.click(), Away);
     }
 
