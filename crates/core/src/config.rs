@@ -275,6 +275,8 @@ pub struct Alerts {
     /// Screenshots wait in the pill for a moment, to be dragged somewhere.
     pub shots: bool,
     pub muted: Vec<String>,
+    /// Discord servers whose calls appear even on Do Not Disturb, read from what Discord keeps on this PC.
+    pub discord: Vec<String>,
     /// By sender: words of which one has to be in the title before it appears, such as the name of a server.
     /// Everything else still waits in the list.
     pub only: BTreeMap<String, Vec<String>>,
@@ -391,7 +393,7 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { do_not_disturb: false, place: NotePlace::Corner, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![], only: BTreeMap::new() }
+        Self { do_not_disturb: false, place: NotePlace::Corner, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![], discord: vec![], only: BTreeMap::new() }
     }
 }
 impl Alerts {

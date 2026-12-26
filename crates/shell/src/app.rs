@@ -390,6 +390,7 @@ impl App {
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
+        os::discord::watch(a.st.cfg.alerts.discord.clone(), a.link.post(Msg::Call));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
         let report = a.link.post(Msg::Cleaner);
         util::thread("memory task", move || report(os::clean_task::installed()));
@@ -1026,6 +1027,11 @@ impl App {
                 self.dirty |= topic::PRIVACY;
             }
             Msg::Notes(e) => self.notes(e),
+            Msg::Call(n) => {
+                if self.st.cfg.alerts.shows(&n.aumid, &n.title) {
+                    self.toast(n);
+                }
+            }
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {

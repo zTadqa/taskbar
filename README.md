@@ -128,6 +128,8 @@ Visual Studio C++ build tools, and run `cargo build --release`; the program is t
 `--quit` ends it, and `--uninstall` (or *Installed apps* in Windows) removes it. Settings, to-dos and the rest live in
 `%LOCALAPPDATA%\Smooth`; `config.toml` can be edited by hand.
 To let an app notify you only from some places, name them there: `[alerts.only]`, then `"com.squirrel.Discord.Discord" = ["Name of the server"]`.
+With `discord = ["Name of the server"]` under `[alerts]`, messages there that mention you appear even while Discord is on Do Not
+Disturb. Smooth reads them from what Discord keeps on this PC, and sends nothing anywhere.
 
 Needs Windows 11 on x64. So far it has run on one build of Windows, 26300.
 

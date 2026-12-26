@@ -8,6 +8,7 @@ pub mod audio;
 pub mod clean_task;
 pub mod clipboard;
 pub mod clean;
+pub mod discord;
 pub mod files;
 pub mod image;
 pub mod keys;

@@ -37,6 +37,8 @@ pub enum Msg {
     Screens(Vec<os::power::Screen>),
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
+    /// Somebody calls on Discord, and Discord itself says nothing.
+    Call(os::notify::Note),
     Tray(os::tray::Event),
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<(bool, Vec<os::stats::Process>)>),
