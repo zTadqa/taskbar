@@ -73,6 +73,8 @@ thread_local! {
     static WATCHED: Cell<isize> = const { Cell::new(0) };
     static NEAR: RefCell<Option<Vec<Rect>>> = const { RefCell::new(None) };
     static IDS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
+    /// Never show a window: only the time is wanted.
+    pub static UNSEEN: Cell<bool> = const { Cell::new(false) };
 }
 
 pub const WAKE: u32 = WM_APP + 1;
@@ -205,7 +207,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_WTSSESSION_CHANGE => match w.0 as u32 {
                 WTS_SESSION_LOCK => push(Ev::Visible(false)),
                 WTS_SESSION_UNLOCK => push(Ev::Visible(true)),
-                _ => {}
+                // From another computer, or back at this one.
+                _ => push(Ev::Power),
             },
             WM_QUERYENDSESSION => {
                 push(Ev::Ending);
@@ -298,6 +301,9 @@ pub fn region(input: isize, boxes: &[(i32, i32, i32, i32, i32)]) {
     }
 }
 pub fn visible(h: isize, on: bool) {
+    if UNSEEN.get() {
+        return;
+    }
     unsafe {
         let _ = ShowWindow(hwnd(h), if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }

@@ -87,14 +87,27 @@ fn recent(st: &State) -> usize {
     }
 }
 
+/// A tile or recent file has just declared its spot. Its picture can arrive on its own.
+fn picture(ui: &mut Ui, key: &str, r: Rect) {
+    if !ui.p.sees(r) {
+        if ui.ahead > 0.0 && ui.p.sees(r.offset(0.0, -ui.ahead)) {
+            ui.st.icon(key);
+        }
+    } else if ui.ink.is_some() {
+        ui.pictures.push((ui.out.spots.len() - 1, r, key.into()));
+    } else {
+        ui.picture_key(key, r);
+    }
+}
+
 fn tile(ui: &mut Ui, r: Rect, id: &str, name: &str) {
     let q = r.inset(4.0, 3.0);
     ui.spot(q, name, 16.0, Act::Launch(id.into())).alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
-    if !ui.p.sees(q) {
+    if !ui.p.sees(q) && (ui.ahead == 0.0 || !ui.p.sees(q.offset(0.0, -ui.ahead))) {
         return;
     }
     let key = ui.st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
-    ui.picture_key(key, rect(q.cx() - 20.0, q.y + 12.0, 40.0, 40.0));
+    picture(ui, key, rect(q.cx() - 20.0, q.y + 12.0, 40.0, 40.0));
     ui.center(name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), 12.0, 400, ui.c.text);
 }
 
@@ -118,7 +131,7 @@ pub fn body(ui: &mut Ui) {
                 r = r.inset(2.0, 2.0);
                 ui.spot(r, name, 12.0, Act::Url(path.clone())).alt = Act::Open(What::Menu(Menu::File(path.clone())));
                 r.cut_left(8.0);
-                ui.picture_key(path, r.cut_left(28.0).center(26.0, 26.0));
+                picture(ui, path, r.cut_left(28.0).center(26.0, 26.0));
                 r.cut_left(10.0);
                 ui.text(name, r, 12.5, 400, c.text);
             }

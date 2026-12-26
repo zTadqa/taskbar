@@ -281,8 +281,46 @@ pub fn earn_foreground() {
     }
 }
 
+/// Does the screen keep up while something moves for this long? Not if more than a third of its pictures take
+/// much longer than they should: than two at 60 a second, or two at what a slower monitor does.
+pub fn keeps_up(time: std::time::Duration) -> bool {
+    use windows::Win32::Graphics::Dwm::*;
+    let mut t = DWM_TIMING_INFO { cbSize: size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+    if unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut t) }.is_err() {
+        return true;
+    }
+    let rate = t.rateRefresh;
+    let limit = 1.75 * (rate.uiDenominator as f32 / rate.uiNumerator.max(1) as f32).max(1.0 / 60.0);
+    let start = std::time::Instant::now();
+    let (mut last, mut waits) = (start, vec![]);
+    while start.elapsed() < time {
+        if unsafe { DwmFlush() }.is_err() {
+            return true;
+        }
+        waits.push(std::mem::replace(&mut last, std::time::Instant::now()).elapsed().as_secs_f32());
+    }
+    smooth(&waits, limit)
+}
+fn smooth(waits: &[f32], limit: f32) -> bool {
+    waits.iter().filter(|w| **w > limit).count() * 3 <= waits.len()
+}
+/// Somebody sits at another computer and gets this screen as a film.
+pub fn remote() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+/// Whoever clicks waits for the interface, so it gets the processor before other programs. That includes
+/// the threads Direct2D paints with, which belong to Windows; hence the whole process.
+pub fn go_first() {
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+}
+/// The calling thread does work nobody is waiting for: back to what every other program has.
+pub fn stand_back() {
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+}
 pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
     let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || unsafe {
+        stand_back();
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         f();
     });
@@ -393,6 +431,12 @@ pub fn give_back() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_late_picture_now_and_then_is_no_trouble() {
+        assert!(super::smooth(&[], 0.03));
+        assert!(super::smooth(&[0.016, 0.016, 0.05, 0.016, 0.016, 0.05, 0.016], 0.03));
+        assert!(!super::smooth(&[0.016, 0.05, 0.033, 0.016, 0.05, 0.016], 0.03));
+    }
     #[test]
     fn sums() {
         assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

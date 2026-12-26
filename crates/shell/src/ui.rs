@@ -187,6 +187,13 @@ pub enum Ink {
     Tray(Rc<Bitmap>),
 }
 impl Ink {
+    pub fn picture(st: &State, k: &str) -> Option<Self> {
+        match st.icon(k) {
+            Some(b) => Some(Self::Picture(Drawn::Icon(b, 1.0))),
+            None if st.bare.borrow().contains(k) => Some(Self::Picture(Drawn::Letter(st.app_name(k)))),
+            None => None,
+        }
+    }
     pub fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Glyph(a, s, c), Self::Glyph(b, t, d)) => (a, s, c) == (b, t, d),
@@ -224,6 +231,9 @@ pub struct Out {
     pub edits: Vec<(Field, Rect, f32)>,
     /// What changes colour or place smoothly instead of being painted; see `Ui::plate`.
     pub plates: Vec<Plate>,
+    /// The slider's spot and the plate that fills it.
+    pub sliders: Vec<(usize, usize)>,
+    pub output: (bool, Option<smooth_platform::audio::Device>),
     /// Where a new row begins: rows come in one after another when the panel opens.
     pub cuts: Vec<f32>,
 }
@@ -284,6 +294,9 @@ pub struct Ui<'a, 'p> {
     pub aloft: bool,
     pub live: Live,
     pub ink: Option<std::cell::RefCell<Vec<(Rect, Ink)>>>,
+    /// Pictures put aside by Start, including ones still on their way.
+    pub pictures: Vec<(usize, Rect, String)>,
+    pub ahead: f32,
 }
 
 /// What depends on the screen the view is on.
@@ -304,6 +317,10 @@ pub enum Kind {
 }
 
 impl Slide {
+    pub fn fill(&self, r: Rect, v: f32) -> Rect {
+        let start = 2.0 * self.inset(r.h);
+        rect(r.x, r.y, start + (r.w - start) * v, r.h)
+    }
     /// Distance from the ends to the centre of the thumb. Leave room for the icon at zero.
     pub fn inset(&self, height: f32) -> f32 {
         match self {
@@ -317,7 +334,7 @@ impl Slide {
 
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
-        Ui { p, st, c: st.pal, out: Out::default(), ctx, aloft: false, live: Live::None, ink: None }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, aloft: false, live: Live::None, ink: None, pictures: vec![], ahead: 0.0 }
     }
     pub fn glass(&self, r: Rect, radius: f32, finish: Finish) {
         Plate::new(r, radius, finish, &self.c).paint(self.p);
@@ -450,9 +467,10 @@ impl<'a, 'p> Ui<'a, 'p> {
         let v = value.clamp(0.0, 1.0);
         let q = r.h / 2.0;
         self.plate(r, q, Finish::Well);
-        let start = 2.0 * slide.inset(r.h);
-        let fill = rect(r.x, r.y, start + (r.w - start) * v, r.h);
-        self.plate(fill, q, Finish::Tint);
+        if self.live == Live::Under {
+            self.out.sliders.push((self.out.spots.len(), self.out.plates.len()));
+        }
+        self.plate(slide.fill(r, v), q, Finish::Tint);
         if let Some(gl) = glyph {
             self.icon(gl, rect(r.x, r.y, r.h, r.h), (r.h * 0.5).min(17.0), self.c.on_accent);
         }
@@ -527,10 +545,8 @@ impl<'a, 'p> Ui<'a, 'p> {
         if !self.p.sees(r) {
             return;
         }
-        match self.st.icon(k) {
-            Some(b) => self.ink(r, Ink::Picture(Drawn::Icon(b, 1.0))),
-            None if self.st.bare.borrow().contains(k) => self.ink(r, Ink::Picture(Drawn::Letter(self.st.app_name(k)))),
-            None => {}
+        if let Some(ink) = Ink::picture(self.st, k) {
+            self.ink(r, ink);
         }
     }
     /// Who a notification is from: their picture with the app in the corner, or just the app.

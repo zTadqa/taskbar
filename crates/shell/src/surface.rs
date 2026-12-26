@@ -1,7 +1,7 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
 use crate::animation::{Button, Icons};
-use crate::state::{Field, Quick, State, What};
+use crate::state::{Act, Field, Quick, Slide, State, What};
 use crate::ui::moves::When;
 use crate::ui::{draw_sprite, growth, Ctx, Drawn, Live as Moving, Out, Spot, Sprite, Ui};
 use crate::views;
@@ -30,7 +30,6 @@ pub struct Cx<'a> {
     pub lens: &'a Lens,
 }
 
-const TILE: f32 = 480.0;
 /// How much an icon grows right under the pointer.
 const GROWTH: f32 = 1.16;
 
@@ -193,11 +192,18 @@ impl Body {
         host.Children()?.InsertAtTop(&clip)?;
         Ok(Body { clip, clip_y: a.y - brim, scroller, strips: BTreeMap::new(), plates, hover, raised: None, meters: vec![], focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
     }
+    // One strip covers most views. Whole multiples of 120 keep seams on pixels at common scales.
+    fn tile(&self) -> f32 {
+        ((self.area.h + BRIM) / 120.0).ceil().clamp(2.0, 5.0) * 120.0
+    }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
-        let k = cx.scale;
-        let last = ((self.total / TILE).ceil() as i32 - 1).max(0);
-        let from = (((self.scroll - TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
-        let to = (((self.scroll + self.area.h + TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
+        let (k, tile) = (cx.scale, self.tile());
+        let last = ((self.total / tile).ceil() as i32 - 1).max(0);
+        let from = (((self.scroll - tile * 0.5) / tile).floor() as i32).clamp(0, last);
+        let end = |extra: f32| (((self.scroll + self.area.h + extra) / tile).floor() as i32).clamp(0, last);
+        // Ask for the next strip's pictures as before. Its surfaces can wait for the first scroll.
+        let ahead = end(tile * 0.5);
+        let to = if self.scroll == 0.0 { end(BRIM) } else { ahead };
         let kids = self.scroller.Children()?;
         self.strips.retain(|i, (l, _)| {
             let keep = (from - !again as i32..=to + !again as i32).contains(i);
@@ -210,8 +216,8 @@ impl Body {
             if self.strips.contains_key(&i) && !again {
                 continue;
             }
-            let y = i as f32 * TILE;
-            let h = TILE.min(self.total - y).max(1.0);
+            let y = i as f32 * tile;
+            let h = tile.min(self.total - y).max(1.0);
             let fresh = !self.strips.contains_key(&i);
             if fresh {
                 self.strips.insert(i, (cx.gfx.layer()?, Icons::default()));
@@ -225,8 +231,14 @@ impl Body {
                     let mut ui = Ui::new(p, cx.st, cx.ctx);
                     ui.live = moving(w, Moving::Over);
                     ui.ink = (!cx.motion.reduced).then(Default::default);
+                    if i == to && to < ahead {
+                        ui.ahead = tile;
+                    }
                     views::body(&mut ui, w);
-                    buttons = Button::collect(&mut ui, w, rect(0., y, self.area.w, h));
+                    let area = rect(0., y, self.area.w, h);
+                    buttons = Button::collect(&mut ui, w, area);
+                    icons.pictures = ui.pictures;
+                    buttons.extend(icons.pictures(cx, area));
                     *out = ui.out;
                 })
             })?;
@@ -263,6 +275,17 @@ impl Body {
                     kids.Remove(&c.visual)?;
                 }
             }
+        }
+        Ok(())
+    }
+    /// Start's captions and places stay put while the pictures come in.
+    fn pictures(&mut self, cx: &Cx) -> Result<()> {
+        let (k, tile, scrolls) = (cx.scale, self.tile(), self.limit() > 0.);
+        for (i, (l, icons)) in &mut self.strips {
+            let y = *i as f32 * tile;
+            let scroll = scrolls.then_some((&self.scroller, (y * k).round(), self.area.h * k, self.total * k));
+            let buttons = icons.pictures(cx, rect(0., y, self.area.w, tile.min(self.total - y)));
+            icons.show(cx, &l.visual, buttons, k, scroll)?;
         }
         Ok(())
     }
@@ -461,6 +484,42 @@ impl Page {
         }
     }
 
+    pub fn can_wait(&self) -> bool {
+        self.held.is_none() && self.pressed.is_none() && !self.turned
+    }
+    pub fn clear_highlights(&mut self) {
+        for f in [self.hover.take(), self.focus.take()].into_iter().flatten() {
+            self.drop_part(&f.visual);
+        }
+    }
+
+    /// With the output tile unchanged, the fill and the icon are already on their own layers.
+    fn sliders(&mut self, cx: &Cx) -> Result<bool> {
+        let out = &mut self.out;
+        let screen = views::quick::brightness(cx.st, cx.ctx);
+        if out.sliders.len() != 1 + screen.is_some() as usize || views::quick::output(cx.st) != (out.output.0, out.output.1.as_ref()) {
+            return Ok(false);
+        }
+        for &(i, plate) in &out.sliders {
+            let s = &mut out.spots[i];
+            let Act::Slide(slide) = &s.act else { return Ok(false) };
+            let value = match slide {
+                Slide::Volume if cx.st.sound.muted => 0.0,
+                Slide::Volume => cx.st.sound.volume,
+                Slide::Brightness(m) => match screen {
+                    Some(b) if b.monitor == *m => b.level,
+                    _ => return Ok(false),
+                },
+                _ => return Ok(false),
+            };
+            s.value = value.clamp(0., 1.);
+            out.plates[plate].r = slide.fill(s.r, s.value);
+            self.icons.slider(cx, i, s.value)?;
+        }
+        arrange(cx, &mut self.plates, &out.plates, false)?;
+        Ok(true)
+    }
+
     /// The list that was there fades out under the new one, then goes.
     fn retire(&mut self, cx: &Cx, old: Body) -> Result<()> {
         let out = cx.motion.content_out();
@@ -486,9 +545,7 @@ impl Page {
             self.root.SetSize(size)?;
             self.above.SetSize(size)?;
             // These are as large as the page.
-            for f in [self.hover.take(), self.focus.take()].into_iter().flatten() {
-                self.drop_part(&f.visual);
-            }
+            self.clear_highlights();
         }
         let mut out = Out::default();
         let mut buttons = vec![];
@@ -1121,6 +1178,7 @@ pub struct Surface {
     pub glass: Glass,
     pub page: Page,
     old: Vec<(Page, Instant)>,
+    restyled: bool,
     /// Where it is or is heading, in units of the interface.
     pub rect: Rect,
 }
@@ -1134,7 +1192,7 @@ impl Surface {
         }
         glass.style(style, &views::glass_palette(cx.st, what), matches!(what, What::Island(_)))?;
         glass.set_anchor(anchor.0, anchor.1)?;
-        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], restyled: false, rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, what, r, false)?;
         s.page.deal(cx, None)?;
@@ -1154,6 +1212,10 @@ impl Surface {
         let other = self.what != *what;
         if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
             change = views::Change::Page;
+        }
+        let restyled = std::mem::take(&mut self.restyled);
+        if restyled {
+            self.rebuild(cx, if change == views::Change::InPlace && !other { r } else { self.rect })?;
         }
         let bar = |w: &What| matches!(w, What::Island(_));
         if bar(&self.what) != bar(what) {
@@ -1206,8 +1268,19 @@ impl Surface {
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
-        } else if sized || other || dirty & views::topics(what) != 0 {
+        } else if sized || other {
             self.page.paint(cx, what, r, false)?;
+        } else if !restyled {
+            match (what, dirty & views::topics(cx.st, what), &mut self.page.body) {
+                (_, 0, _) => {}
+                (What::Start, views::topic::ICONS, Some(b)) if !cx.motion.reduced => b.pictures(cx)?,
+                (What::Quick(Quick::Main), views::topic::SOUND, None) if cx.st.sliding && !cx.motion.reduced => {
+                    if !self.page.sliders(cx)? {
+                        self.page.paint(cx, what, r, false)?;
+                    }
+                }
+                _ => self.page.paint(cx, what, r, false)?,
+            }
         }
         self.rect = r;
         self.glass.move_to(self.shape(cx, r), spring)
@@ -1221,8 +1294,13 @@ impl Surface {
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }
+        // The refresh that follows has the new sizes. Paint once, at those sizes.
+        self.restyled = true;
+        Ok(())
+    }
+    fn rebuild(&mut self, cx: &Cx, r: Rect) -> Result<()> {
         let mut next = Page::new(cx, &self.glass)?;
-        next.paint(cx, &self.what, self.rect, false)?;
+        next.paint(cx, &self.what, r, false)?;
         if let (Some(b), Some(old)) = (&mut next.body, &self.page.body) {
             b.resume(cx, &self.what, old.scroll)?;
         }

@@ -2,6 +2,7 @@
 mod acts;
 mod animation;
 mod app;
+mod bench;
 mod button;
 mod clips;
 mod drop;

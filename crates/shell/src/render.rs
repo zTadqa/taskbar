@@ -45,6 +45,13 @@ pub fn run(args: &[String]) -> Result<()> {
             let out = args.get(1).map_or("out.png", String::as_str);
             return os::image::save_png(std::path::Path::new(out), &icons(&gfx, scale)?);
         }
+        if name == "bench" {
+            copy(&mut st);
+            if let Some(glass) = val("live") {
+                return crate::bench::live(&gfx, st, glass);
+            }
+            return crate::bench::run(&gfx, st, val("scale").map_or(1.25, |_| scale), val("cores").and_then(|n| n.parse().ok()), val("busy").and_then(|n| n.parse().ok()).unwrap_or(0));
+        }
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
             let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && *a != "pl" && !a.contains('=')).collect();

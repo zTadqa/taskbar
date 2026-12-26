@@ -46,7 +46,10 @@ pub struct Shared {
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
     ink: RefCell<HashMap<char, (f32, f32)>>,
+    emoji: RefCell<Vec<(Emoji, ID2D1Bitmap1, u32)>>,
 }
+
+type Emoji = (&'static str, TextStyle, f32, Rect);
 
 /// The size of a line of text, by its text, size and weight.
 type Widths = HashMap<(String, u32, u16), (f32, f32)>;
@@ -63,6 +66,7 @@ impl Shared {
                 tabular,
                 widths: Default::default(),
                 ink: Default::default(),
+                emoji: Default::default(),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
@@ -75,6 +79,10 @@ impl Shared {
         *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
+        self.clear_emoji();
+    }
+    pub(crate) fn clear_emoji(&self) {
+        self.emoji.borrow_mut().clear();
     }
     pub fn has_family(&self, name: &str) -> bool {
         unsafe {
@@ -389,6 +397,38 @@ impl<'a> Painter<'a> {
             // the icons beside them. Capitals belong in the middle.
             self.dc.DrawTextLayout(v2(a.x, a.y - t.size * 0.064), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
+    }
+    /// Colour glyphs can have hundreds of paths. Keep the small finished picture, on whole pixels.
+    pub fn emoji(&self, s: &'static str, a: Rect, t: TextStyle) {
+        if !self.sees(a) {
+            return;
+        }
+        let k = self.scale;
+        let (x, y) = (a.x * k + self.base.M31, a.y * k + self.base.M32);
+        let (w, h) = ((a.w * k).ceil() + 2., (a.h * k).ceil() + 2.);
+        // Half a MiB of pixels at most, even across screens at different scales.
+        const LIMIT: u32 = 128 * 1024;
+        let pixels = (w * h) as u32;
+        if pixels > LIMIT {
+            return self.text(s, a, t);
+        }
+        // The same glyph a fraction of a pixel further along has different edges.
+        let at = rect((x - x.floor()) / k, (y - y.floor()) / k, a.w, a.h);
+        let key = (s, t, k, at);
+        let mut cache = self.gfx.shared.emoji.borrow_mut();
+        let bitmap = if let Some((_, b, _)) = cache.iter().find(|e| e.0 == key) {
+            b
+        } else {
+            let Ok((_, b)) = self.gfx.bitmap(w as u32, h as u32, k, |p| p.text(s, at, t)) else { return self.text(s, a, t) };
+            let mut used = pixels + cache.iter().map(|e| e.2).sum::<u32>();
+            while cache.len() >= 32 || used > LIMIT {
+                used -= cache.remove(0).2;
+            }
+            cache.push((key, b, pixels));
+            &cache.last().unwrap().1
+        };
+        let to = rect(a.x - at.x, a.y - at.y, w / k, h / k);
+        unsafe { self.dc.DrawBitmap(bitmap, Some(&r(to)), 1., D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
     }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
         self.gfx.shared.measure(s, size, weight, None).0

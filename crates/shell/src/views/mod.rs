@@ -76,11 +76,16 @@ pub fn title(st: &State, w: &What) -> String {
     }
 }
 
-pub fn topics(w: &What) -> u32 {
+pub fn topics(st: &State, w: &What) -> u32 {
     use smooth_core::config::Island as I;
     use topic::*;
     match w {
-        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
+        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | AGENDA | CLOCK | LISTS | match st.pill() {
+            Pill::Volume => SOUND,
+            Pill::Agents | Pill::Toast | Pill::Shot => ICONS,
+            Pill::Media if st.cover.is_none() => ICONS,
+            _ => 0,
+        },
         What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY | RAM,
         What::Island(I::Tray) => TRAY | ICONS,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
@@ -91,7 +96,8 @@ pub fn topics(w: &What) -> u32 {
         What::Widget(I::Ai) => LIMITS | CLOCK | ICONS,
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
-        What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
+        What::Island(I::Wallpaper) => WALL,
+        What::Widget(I::Wallpaper) => WALL | ICONS,
         What::Widget(_) => VIEW,
         What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
@@ -264,16 +270,30 @@ pub fn body(ui: &mut Ui, w: &What) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn state() -> State {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        State::new(Default::default(), look)
+    }
+
     /// A logo that arrives after the panel has opened must not wait for the next minute to be seen.
     #[test]
     fn the_limits_are_painted_again_when_a_logo_arrives() {
-        assert_ne!(topics(&What::Widget(smooth_core::config::Island::Ai)) & topic::ICONS, 0);
+        let st = state();
+        assert_ne!(topics(&st, &What::Widget(smooth_core::config::Island::Ai)) & topic::ICONS, 0);
+    }
+
+    #[test]
+    fn only_the_volume_pill_needs_the_volume() {
+        let mut st = state();
+        let pill = What::Island(smooth_core::config::Island::Pill);
+        assert_eq!(topics(&st, &pill) & topic::SOUND, 0);
+        st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert_ne!(topics(&st, &pill) & topic::SOUND, 0);
     }
 
     #[test]
     fn only_the_list_changes_under_the_same_chrome() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
-        let mut st = State::new(Default::default(), look);
+        let mut st = state();
         let home = key(&st, &What::Home);
         st.tab = Tab::Todo;
         let todo = key(&st, &What::Home);

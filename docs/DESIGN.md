@@ -95,6 +95,8 @@ With motion reduced the page paints its own icons as usual.
 In Quick settings the parts that move are declared (`Ui::plate`, `Ui::knob`). They share one shape visual under
 the painting. Each shadow uses its plate's geometry, so it follows even mid-glide. The gradient stops blend in place.
 When the panel opens, slices of the painting come in row by row with their plates. A dragged slider follows without a spring.
+On the main page the fill already has a plate. Dragging moves that plate and turns the sun or changes the speaker
+when the volume crosses a mark. The spot keeps the current value for screen readers.
 The mixer takes the place of the two rows of shortcuts, keeping the volume control and the tray under the pointer.
 
 To put a moving value somewhere *at once*, start an animation of a millisecond (`glass::put`). Stopping the old one and setting the value looks right
@@ -113,8 +115,17 @@ testing, keyboard focus, hover frames and screen readers. There is no tree of wi
 correction is kept in ems, once per glyph. Volume, Wi-Fi and battery levels borrow the full glyph's correction so that
 the part that stays visible never moves.
 
-Everything that changes has a topic (a bit). A message sets bits, and a surface repaints if it cares about one of them. Long lists are
-painted in strips, only near what is visible.
+Everything that changes has a topic (a bit). A message sets bits, and a surface repaints if it cares about one of them.
+Islands crowded out by a growing panel keep their paint until they return. They remember the bits that came in while
+they were away. A change of style drops those islands and rebuilds the visible pages once, at their new sizes.
+
+Long lists are painted in strips sized to the view. Start asks for pictures a strip ahead, but waits for the first
+scroll to paint that strip. Each painted strip remembers which picture belongs to which spot. A picture arriving
+on its own leaves the captions and the rest of the page alone. Icons in the same row share the gradient at the edges.
+
+Weather keeps the pixels of a colour glyph at each size, scale and fractional position. The pictures together take
+at most half a MiB of pixels. Changing the font or replacing the device releases them. `Gfx::trim`
+does not: nearly every opening comes after one, and drawing them anew would take 35 ms each time instead of 4.
 
 Direct2D draws into composition surfaces. The device is WARP, Windows' software rasteriser: the pictures are small and
 rarely change, and on the computer this was written on the driver of a hardware device alone took the program from 31 to 110 MB. The blur, the springs and the blending are done by
@@ -141,7 +152,21 @@ Four things learned the hard way:
 - the dispatcher queue controller must live as long as its thread;
 - do not touch the compositor in a tick that changes nothing, because every touch makes it draw a frame.
 
-Slow work (files, network, icons, sound, media) lives on other threads and answers with messages.
+Slow work (files, network, icons, sound, media) lives on other threads and answers with messages. That includes writing the settings and
+lists to the disk; only when the program or the session ends does the interface wait for it. Pictures that arrive within 60 ms are
+painted together.
+
+A movement starts when the interface's thread is back in `GetMessageW`, so whatever holds that thread up is seen as a hitch. On a busy
+computer most of that was waiting for the processor. The process therefore runs one priority class above normal: the threads WARP paints
+with belong to Windows and cannot be told apart. Everything started with `util::thread` steps back to what other programs have.
+
+### When the computer has a hard time
+
+While panels open and close the live blur takes about a quarter to a half more of the graphics card than the picture of the wallpaper (`bench live=`).
+So *live* glass becomes *wallpaper* glass in battery saver, over Remote Desktop, when `CompositionCapabilities` calls effects slow or
+unsupported, and when more than a third of the frames were late in three openings in a row. That last look costs 300 ms of `DwmFlush` on a
+thread of its own per opening, and its verdict holds until the program ends. The other three are asked again when Windows
+reports a change of power or session.
 
 ## Memory
 
@@ -342,6 +367,11 @@ Every file is written next to the old one and then swapped in, so a power cut le
 - `smooth --render <view> out.png [light] [pl] [scale=1.5] [wall=picture.jpg]` paints one view with made-up data and no window: `bar`, `memory`, `memory-clean`, `memory-deep`, `home`,
   `month`, `notes`, `start`, `search`, `clips`, `clips-pictures`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `button`, `button-ready`, `button-up`, `toast`, `toasts`, `settings-look`, `widget-ai`, `pill-timer`, `update`, `updating`…
 - `smooth --render icons out.png scale=1.25` shows each glyph at rest, 30%, 60% and rest again, from the same keys.
+- `smooth --render bench [cores=1] [busy=2]` times the interface thread in hidden windows. `pump1` and `pump50`
+  give the first and median time handing work to Windows. `sumDraw` counts paints across all tries. The compositor's
+  frame times on screen are outside this measurement.
+- `smooth --render bench live=blur|wallpaper|solid|plain|hop` opens and closes panels on the real screen for ten seconds and prints the time between
+  frames. It only starts when nobody has touched the computer for five minutes, and stops when somebody does.
 - `smooth --render layers <folder> <view>…` takes views apart: the content without the glass, icons on their own, and `layers.json` with where it all goes.
   Views can have a value there, such as `pill-volume:0.4` or `search:timer 10`. Pictures and the film are put together from these.
 - `SMOOTH_HOME` is the data folder. Two copies with different folders can run at once.

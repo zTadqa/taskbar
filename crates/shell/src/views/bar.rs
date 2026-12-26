@@ -308,7 +308,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             };
             if let Some(w) = &st.weather {
                 chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
-                    f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
+                    let sky = sky_glyph(w.sky, w.day);
+                    let width = f.sh.measure(sky, 14.0, 400, None).0.ceil() + 1.0;
+                    f.add(width, |ui, r| ui.p.emoji(sky, r, Ui::style(14.0, 400, c.text, Align::Left)));
                     f.gap(5.0);
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });

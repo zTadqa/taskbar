@@ -53,7 +53,7 @@ fn tray_picture(ui: &Ui, i: usize, r: Rect) {
         None => ui.ink(r, Ink::Picture(Drawn::Letter(tray_label(ui.st, i)))),
     }
 }
-fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
+pub fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     st.screens.iter().find(|s| s.monitor == ctx.monitor)
 }
 
@@ -198,6 +198,10 @@ pub fn mode_name(m: Mode) -> &'static str {
     }
 }
 
+pub fn output(st: &State) -> (bool, Option<&smooth_platform::audio::Device>) {
+    (st.sound.muted, st.sound.devices.iter().find(|d| d.id == st.sound.device))
+}
+
 fn main(ui: &mut Ui, mut a: Rect, scrolling: bool) {
     let (st, c) = (ui.st, ui.c);
     let n = &st.net;
@@ -229,7 +233,8 @@ fn main(ui: &mut Ui, mut a: Rect, scrolling: bool) {
     a.cut_top(GAP);
     ui.out.cuts.push(a.y);
     let row = a.cut_top(WIDE).columns(2, GAP);
-    let out = st.sound.devices.iter().find(|d| d.id == st.sound.device);
+    let (muted, out) = output(st);
+    ui.out.output = (muted, out.cloned());
     wide(
         ui,
         row[0],

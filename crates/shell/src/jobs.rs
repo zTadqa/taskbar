@@ -24,6 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub enum Msg {
     Key(os::keys::Key),
     Cleaner(bool),
+    /// What was to be written to disk was, or could not be.
+    Saved,
+    /// Did the screen keep up while a panel opened?
+    KeptUp(bool),
     Cleaned(crate::memory::Outcome),
     Track(Option<os::media::Track>),
     Players(Vec<os::media::Player>),

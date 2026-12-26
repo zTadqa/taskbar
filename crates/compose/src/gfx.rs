@@ -2,6 +2,7 @@
 use crate::painter::{Painter, Shared};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Foundation::Size;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
@@ -25,6 +26,8 @@ pub struct Gfx {
     pub shared: Rc<Shared>,
     /// Bumped when the graphics device is replaced; every surface must be painted again.
     generation: Cell<u64>,
+    /// How often something was painted, how many surfaces were made or resized for it, and how long it took.
+    pub work: Cell<(u32, u32, Duration)>,
 }
 
 /// Painting happens on the processor: a page is a few milliseconds of work, once, and every
@@ -53,7 +56,7 @@ impl Gfx {
             let d3d = d3d_device()?;
             let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
             let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1) }))
+            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1), work: Cell::default() }))
         }
     }
     /// Only what is needed to measure text.
@@ -78,6 +81,7 @@ impl Gfx {
                 Ok(())
             })();
             if made.is_ok() {
+                self.shared.clear_emoji();
                 self.generation.set(self.generation.get() + 1);
             }
             made.is_ok()
@@ -102,22 +106,29 @@ impl Gfx {
             painted: Cell::new(0),
         })
     }
-    /// Paint into memory instead of on screen. Pixels are premultiplied BGRA.
-    pub fn offscreen(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<Vec<u8>> {
+    pub(crate) fn bitmap(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<(ID2D1DeviceContext, ID2D1Bitmap1)> {
         unsafe {
             let dc = self.device.borrow().CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
-            let mut props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
+            let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
             let size = D2D_SIZE_U { width: w, height: h };
             let target = dc.CreateBitmap(size, None, 0, &props)?;
-            props.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-            let read = dc.CreateBitmap(size, None, 0, &props)?;
             dc.SetTarget(&target);
             dc.BeginDraw();
             dc.Clear(None);
             let base = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: 0.0, M32: 0.0 };
             draw(&mut Painter::new(&dc, self, base, scale, (w as f32 / scale, h as f32 / scale)));
             dc.EndDraw(None, None)?;
+            Ok((dc, target))
+        }
+    }
+    /// Paint into memory instead of on screen. Pixels are premultiplied BGRA.
+    pub fn offscreen(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<Vec<u8>> {
+        let (dc, target) = self.bitmap(w, h, scale, draw)?;
+        unsafe {
+            let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+            let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, ..Default::default() };
+            let read = dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)?;
             read.CopyFromBitmap(None, &target, None)?;
             let m = read.Map(D2D1_MAP_OPTIONS_READ)?;
             let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -144,6 +155,7 @@ impl Layer {
     /// Paint `w`×`h` DIPs at `scale`. The surface is reused while the size stays the same.
     pub fn paint(&self, w: f32, h: f32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<()> {
         let px = ((w * scale).ceil().max(1.0) as i32, (h * scale).ceil().max(1.0) as i32);
+        let (started, new) = (Instant::now(), self.size.get() != px);
         unsafe {
             let mut slot = self.surface.borrow_mut();
             if slot.is_none() {
@@ -171,6 +183,8 @@ impl Layer {
             draw(&mut Painter::new(&dc, &self.gfx, base, scale, (w, h)));
             interop.EndDraw()?;
             self.painted.set(self.gfx.generation());
+            let (paints, made, took) = self.gfx.work.get();
+            self.gfx.work.set((paints + 1, made + new as u32, took + started.elapsed()));
             Ok(())
         }
     }

@@ -170,6 +170,8 @@ pub struct Overlay {
     cargo: Option<Surface>,
     target: Option<[Frame; 2]>,
     leaving: Vec<(Surface, Option<Carrier>)>,
+    /// Islands crowded out by the open panel, and what changed while they were away.
+    aside: Vec<(Surface, Carrier, u32)>,
     /// Drag previews fading out after a drop, cards that slide away, and when to remove them.
     fading_drags: Vec<(ContainerVisual, Instant)>,
     /// Only one screenshot can own the pill. Fading clipboard drags are independent.
@@ -241,6 +243,7 @@ impl Overlay {
             cargo: None,
             target: None,
             leaving: vec![],
+            aside: vec![],
             fading_drags: vec![],
             shot_flight: None,
             held: None,
@@ -276,6 +279,7 @@ impl Overlay {
 
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
+        self.forget_aside();
         self.wall = None;
         let backdrop = match wall {
             _ if solid => Backdrop::Solid,
@@ -368,6 +372,9 @@ impl Overlay {
         let unseen = std::mem::take(&mut self.unseen);
 
         let mut old = std::mem::take(&mut self.bar);
+        for (_, _, missed) in &mut self.aside {
+            *missed |= dirty;
+        }
         for (i, r) in &places {
             let what = panel.as_ref().map(|p| &p.what).filter(|_| grown.is_some_and(|(owner, _)| owner == *i)).cloned().unwrap_or(What::Island(*i));
             match old.iter().position(|b| b.0 == *i) {
@@ -396,7 +403,24 @@ impl Overlay {
                     self.bar.push((*i, s));
                 }
                 None => {
-                    let s = Surface::new(&cx, &self.style, size, &what, *r, edge)?;
+                    let saved = self.aside.iter().position(|(s, _, _)| s.what == what).and_then(|n| {
+                        let (s, c, missed) = self.aside.swap_remove(n);
+                        if s.glass.leaving() {
+                            self.leaving.push((s, Some(c)));
+                            None
+                        } else {
+                            Some((s, c, missed))
+                        }
+                    });
+                    let s = if let Some((mut s, c, missed)) = saved {
+                        self.bars.Children()?.Remove(&c.visual)?;
+                        c.visual.Children()?.Remove(&s.glass.root)?;
+                        s.page.clear_highlights();
+                        s.update(&cx, &what, *r, missed, None)?;
+                        s
+                    } else {
+                        Surface::new(&cx, &self.style, size, &what, *r, edge)?
+                    };
                     let c = Carrier::new(&self.gfx, &s.glass)?;
                     self.bars.Children()?.InsertAtTop(&c.visual)?;
                     if first || !self.side.shows(*i) {
@@ -413,7 +437,13 @@ impl Overlay {
         for (i, s) in old {
             s.glass.pop_out(motion.popover())?;
             let c = self.carriers.iter().position(|c| c.0 == i).map(|k| self.carriers.remove(k).1);
-            self.leaving.push((s, c));
+            match c {
+                Some(c) if grown.is_some() && s.what == What::Island(i) && s.page.can_wait() => self.aside.push((s, c, dirty)),
+                c => self.leaving.push((s, c)),
+            }
+        }
+        if grown.is_none() {
+            self.forget_aside();
         }
 
         if first {
@@ -488,6 +518,10 @@ impl Overlay {
         self.button_view(st, motion)?;
         self.mask(st);
         Ok(())
+    }
+
+    fn forget_aside(&mut self) {
+        self.leaving.extend(self.aside.drain(..).map(|(s, c, _)| (s, Some(c))));
     }
 
     fn button_view(&mut self, st: &State, motion: Motion) -> Result<()> {
@@ -964,6 +998,9 @@ impl Overlay {
         }
         for c in self.carriers.iter().map(|c| &c.1).chain(self.cards.iter().map(|c| &c.2)) {
             soon(c.tick(now));
+        }
+        for (s, _, _) in &mut self.aside {
+            soon(s.tick(now));
         }
         self.leaving.retain_mut(|(s, c)| {
             let t = s.tick(now);

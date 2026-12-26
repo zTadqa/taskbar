@@ -49,6 +49,8 @@ pub enum Tick {
     Windows,
     /// Is anything covering a screen?
     Look,
+    /// Pictures arrive one after another; the page is painted once for all that came meanwhile.
+    Icons,
     Cover,
     Tip,
     /// The pointer left a preview.
@@ -105,6 +107,8 @@ struct TrayMenu {
 const GIVE_BACK: u32 = 3;
 /// How long a login code is offered.
 const CODE: Duration = Duration::from_secs(45);
+/// So many openings in a row that the screen did not keep up with are no coincidence.
+const LATE: u32 = 3;
 /// How often to look for a new version, in milliseconds.
 const LOOK: u64 = 6 * 60 * 60_000;
 
@@ -116,6 +120,15 @@ pub struct Unsaved {
     pub own: bool,
     pub stash: bool,
     pub screen: bool,
+}
+impl Unsaved {
+    fn again(&mut self, u: Unsaved) {
+        self.config |= u.config;
+        self.todos |= u.todos;
+        self.own |= u.own;
+        self.stash |= u.stash;
+        self.screen |= u.screen;
+    }
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
@@ -165,6 +178,12 @@ pub struct App {
     pub dirty: u32,
     timers: Vec<(Tick, Instant)>,
     pub unsaved: Unsaved,
+    /// It is being written right now.
+    saving: Option<(std::thread::JoinHandle<bool>, Unsaved)>,
+    /// The live blur asks more of this computer than it should give right now.
+    spare: bool,
+    /// How often in a row the screen did not keep up while a panel opened. Three is a habit.
+    behindhand: u32,
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
@@ -246,6 +265,12 @@ pub struct App {
     quit: bool,
 }
 
+/// Is the graphics card up to blurring what is behind a window?
+pub fn effects() -> Result<bool> {
+    let c = windows::UI::Composition::CompositionCapabilities::GetForCurrentView()?;
+    Ok(c.AreEffectsSupported()? && c.AreEffectsFast()?)
+}
+
 pub fn file(name: &str) -> PathBuf {
     util::data_dir().join(name)
 }
@@ -303,6 +328,9 @@ impl App {
             dirty: topic::ALL,
             timers: vec![],
             unsaved: Unsaved::default(),
+            saving: None,
+            spare: false,
+            behindhand: 0,
             lister: wins::Lister::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
@@ -354,6 +382,7 @@ impl App {
             quit: false,
         };
         a.tidy();
+        a.spare = a.strained();
         a.look();
         a.windows();
         a.build()?;
@@ -737,7 +766,8 @@ impl App {
             }
             Tick::Clean if self.st.update.busy() => {}
             Tick::Clean => crate::update::clean(),
-            Tick::Save => self.save(),
+            Tick::Save => self.save_aside(),
+            Tick::Icons => self.dirty |= topic::ICONS,
             Tick::Restyle => self.restyle(),
             Tick::Display => self.rebuild(),
             Tick::Trim => {
@@ -1021,6 +1051,12 @@ impl App {
                 }
             }
             Msg::Cleaned(outcome) => self.cleaned(outcome),
+            Msg::Saved => self.saved(),
+            Msg::KeptUp(yes) if self.behindhand < LATE => {
+                self.behindhand = if yes { 0 } else { self.behindhand + 1 };
+                self.relieve();
+            }
+            Msg::KeptUp(_) => {}
             Msg::Stats(s, top) => {
                 let load = smooth_core::memory::percent(s.mem_used, s.mem_total);
                 if st.cfg.bar.memory && load != smooth_core::memory::percent(st.stats.mem_used, st.stats.mem_total) {
@@ -1062,7 +1098,8 @@ impl App {
                     return;
                 }
                 icons.insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
-                self.dirty |= topic::ICONS;
+                drop(icons);
+                self.after(Tick::Icons, 60);
             }
             Msg::Apps(v) => {
                 if st.apps == v {
@@ -1250,7 +1287,7 @@ impl App {
         !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid
     }
     fn wallpaper_glass(&self) -> bool {
-        self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && !util::win11())
+        self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && (self.spare || !util::win11()))
     }
     pub fn restyle(&mut self) {
         let solid = self.solid();
@@ -1656,6 +1693,18 @@ impl App {
             self.st.battery = b;
             self.dirty |= topic::POWER;
         }
+        self.relieve();
+    }
+    fn strained(&self) -> bool {
+        self.behindhand >= LATE || self.st.battery.is_some_and(|b| b.saver) || util::remote() || !effects().unwrap_or(true)
+    }
+    /// Glass from the wallpaper instead of live blur for as long as the computer has a hard time.
+    fn relieve(&mut self) {
+        let spare = self.strained();
+        if std::mem::replace(&mut self.spare, spare) != spare && self.st.cfg.look.glass == Glass::Live && !self.solid() {
+            self.restyle();
+            self.wallpaper();
+        }
     }
     /// Give the time since the last look to the app that was in front, unless nobody was there.
     fn screen_time(&mut self) {
@@ -1736,6 +1785,10 @@ impl App {
             self.prepare(&what);
         }
         self.dirty |= topic::VIEW;
+        if fresh && !self.motion.reduced && !self.solid() && !self.wallpaper_glass() {
+            let report = self.link.post(Msg::KeptUp);
+            std::thread::spawn(move || report(util::keeps_up(Duration::from_millis(300))));
+        }
         if (what != What::Switcher || self.st.switch_mode == SwitchMode::WinTab) && !self.run.hands_off {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
                 let front = wins::foreground();
@@ -2352,28 +2405,48 @@ impl App {
         self.dirty = topic::ALL;
     }
 
+    /// Returns when everything is on the disk.
     pub fn save(&mut self) {
+        self.save_aside();
+        self.saved();
+        // There may have been something in the works already.
+        self.save_aside();
+        self.saved();
+    }
+    /// Waiting for a disk can take longer than a movement, so another thread does it.
+    fn save_aside(&mut self) {
+        if self.saving.is_some() {
+            return self.later(Tick::Save, 400);
+        }
         let u = std::mem::take(&mut self.unsaved);
         let st = &self.st;
-        let mut ok = true;
-        if u.config {
-            ok &= st.cfg.save(&file("config.toml")).is_ok();
+        let files: Vec<_> = [
+            u.config.then(|| ("config.toml", st.cfg.text())),
+            u.todos.then(|| ("todos.json", store::text(&st.todos))),
+            u.own.then(|| ("events.json", store::text(&st.own))),
+            u.stash.then(|| ("stash.json", store::text(&st.stash))),
+            u.screen.then(|| ("screen.json", store::text(&st.screen))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if files.is_empty() {
+            return;
         }
-        if u.todos {
-            ok &= store::save(&file("todos.json"), &st.todos).is_ok();
-        }
-        if u.own {
-            ok &= store::save(&file("events.json"), &st.own).is_ok();
-        }
-        if u.stash {
-            ok &= store::save(&file("stash.json"), &st.stash).is_ok();
-        }
-        if u.screen {
-            ok &= store::save(&file("screen.json"), &st.screen).is_ok();
-        }
-        if !ok {
+        let link = self.link.clone();
+        let work = std::thread::spawn(move || {
+            util::stand_back();
+            let ok = files.into_iter().fold(true, |ok, (name, text)| text.and_then(|t| store::write_atomic(&file(name), t.as_bytes())).is_ok() && ok);
+            link.send(Msg::Saved);
+            ok
+        });
+        self.saving = Some((work, u));
+    }
+    fn saved(&mut self) {
+        let Some((work, u)) = self.saving.take() else { return };
+        if !work.join().unwrap_or(false) {
             // The disk may be full or busy; what is not written yet is not forgotten.
-            self.unsaved = u;
+            self.unsaved.again(u);
             self.later(Tick::Save, 30_000);
         }
     }
@@ -2412,6 +2485,7 @@ pub fn start(run: Run) -> Result<()> {
         unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
+    util::go_first();
     App::new(run)?.main_loop();
     Ok(())
 }

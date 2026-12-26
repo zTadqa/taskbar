@@ -5,7 +5,7 @@ use crate::surface::Cx;
 use crate::ui::moves::{Kind, Movement, Part, Pose, When};
 use crate::ui::{g, Ink, Role, Ui};
 use smooth_compose::glass::span;
-use smooth_compose::parts::soft_edges;
+use smooth_compose::parts::{edge_mask, mask};
 use smooth_compose::Layer;
 use smooth_core::Rect;
 use smooth_motion::Motion;
@@ -63,7 +63,10 @@ impl Button {
 }
 
 #[derive(Default)]
-pub struct Icons(Vec<Icon>);
+pub struct Icons {
+    items: Vec<Icon>,
+    pub pictures: Vec<(usize, Rect, String)>,
+}
 
 struct Icon {
     button: Button,
@@ -80,8 +83,13 @@ fn xy(x: f32, y: f32) -> Vector3 {
 }
 
 impl Icons {
+    pub fn pictures(&self, cx: &Cx, area: Rect) -> Vec<Button> {
+        let here = self.pictures.iter().filter(|(_, r, _)| area.contains(r.cx(), r.cy()));
+        here.filter_map(|(spot, r, key)| Some(Button { spot: *spot, kind: Kind::Picture, r: r.offset(0., -area.y), ink: Ink::picture(cx.st, key)? })).collect()
+    }
     pub fn show(&mut self, cx: &Cx, parent: &SpriteVisual, buttons: Vec<Button>, k: f32, scroll: Option<(&ContainerVisual, f32, f32, f32)>) -> Result<()> {
-        let mut old = std::mem::take(&mut self.0);
+        let mut old = std::mem::take(&mut self.items);
+        let mut row = None;
         let again = !old.is_empty();
         for b in buttons {
             let icon = if let Some(i) = old.iter().position(|i| b.replaces(&i.button)) {
@@ -102,14 +110,14 @@ impl Icons {
             } else {
                 let connected = matches!(b.kind, Kind::Glyph(g) if g::WIFI.contains(&g))
                     && old.iter().any(|i| i.button.spot == b.spot && i.button.kind == Kind::Glyph(g::OFFLINE));
-                let mut icon = Icon::new(cx, b, k, scroll)?;
+                let mut icon = Icon::new(cx, b, k, scroll, &mut row)?;
                 if connected || again && icon.button.kind == Kind::Glyph(g::CHECK) {
                     icon.play(cx.motion, When::Changed)?;
                 }
                 parent.Children()?.InsertAtTop(&icon.root)?;
                 icon
             };
-            self.0.push(icon);
+            self.items.push(icon);
         }
         for icon in old {
             icon.root.Parent()?.Children()?.Remove(&icon.root)?;
@@ -120,8 +128,8 @@ impl Icons {
     /// in flight, leaving the other visual with the outgoing page for its fade.
     pub fn inherit(&mut self, old: &mut Self, motion: Motion) -> Result<()> {
         let now = Instant::now();
-        for a in &mut old.0 {
-            let Some(b) = self.0.iter_mut().find(|b| b.button.replaces(&a.button) && b.em == a.em) else { continue };
+        for a in &mut old.items {
+            let Some(b) = self.items.iter_mut().find(|b| b.button.replaces(&a.button) && b.em == a.em) else { continue };
             let changed = b.button.kind.change(a.button.kind);
             if now < a.until {
                 let (x, y) = (a.moving.Brush()?, b.moving.Brush()?);
@@ -144,14 +152,33 @@ impl Icons {
         Ok(())
     }
     pub fn play(&mut self, motion: Motion, spot: usize, when: When) -> Result<()> {
-        for i in self.0.iter_mut().filter(|i| i.button.spot == spot) {
+        for i in self.items.iter_mut().filter(|i| i.button.spot == spot) {
             i.play(motion, when)?;
+        }
+        Ok(())
+    }
+    pub fn slider(&mut self, cx: &Cx, spot: usize, value: f32) -> Result<()> {
+        for i in self.items.iter_mut().filter(|i| i.button.spot == spot) {
+            match (&mut i.button.kind, &mut i.button.ink) {
+                (Kind::Brightness(v), _) if *v != value => {
+                    *v = value;
+                    i.brightness()?;
+                }
+                (Kind::Volume, Ink::Glyph(g, ..)) => {
+                    let now = crate::views::bar::volume_glyph(cx.st);
+                    if *g != now {
+                        *g = now;
+                        i.draw(cx, cx.scale)?;
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
     /// A row entering Quick settings takes its icons with it.
     pub fn row(&self, parent: &SpriteVisual, top: f32, bottom: f32, k: f32) -> Result<()> {
-        for i in &self.0 {
+        for i in &self.items {
             let y = i.button.r.cy() * k;
             if y >= top && y < bottom && i.root.Parent()? != parent.cast::<ContainerVisual>()? {
                 i.root.Parent()?.Children()?.Remove(&i.root)?;
@@ -167,7 +194,7 @@ impl Icon {
     fn origin(&self, k: f32, top: f32) -> Vector3 {
         xy((self.button.r.cx() * k - self.centre.X).round(), (self.button.r.cy() * k - self.centre.Y).round() - top)
     }
-    fn new(cx: &Cx, button: Button, k: f32, scroll: Option<(&ContainerVisual, f32, f32, f32)>) -> Result<Self> {
+    fn new(cx: &Cx, button: Button, k: f32, scroll: Option<(&ContainerVisual, f32, f32, f32)>, row: &mut Option<(f32, CompositionLinearGradientBrush)>) -> Result<Self> {
         let c = &cx.gfx.compositor;
         let root = c.CreateContainerVisual()?;
         let paint = cx.gfx.layer()?;
@@ -184,7 +211,11 @@ impl Icon {
         icon.root.SetOffset(xy(left, top))?;
         icon.draw(cx, k)?;
         if let Some((host, y, view, total)) = scroll {
-            soft_edges(cx.gfx, &icon.paint, &host.cast()?, y + top, view, total, 26. * k)?;
+            // The same gradient follows every picture in a row.
+            if row.as_ref().is_none_or(|(at, _)| *at != top) {
+                *row = Some((top, edge_mask(cx.gfx, &host.cast()?, y + top, view, total, 26. * k)?));
+            }
+            mask(cx.gfx, &icon.paint, &row.as_ref().unwrap().1)?;
         }
         let base = &icon.paint.visual;
         icon.root.Children()?.InsertAtTop(base)?;

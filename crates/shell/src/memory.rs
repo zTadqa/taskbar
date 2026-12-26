@@ -234,7 +234,10 @@ impl App {
         }
         let link = self.link.clone();
         let outcome = Outcome { session: self.cleaning.session, quiet, installed: None, toggle: None, measured: None, notice: "" };
-        let worker = std::thread::Builder::new().name("memory".into()).spawn(move || link.send(Msg::Cleaned(outcome.perform(work, prompt))));
+        let worker = std::thread::Builder::new().name("memory".into()).spawn(move || {
+            util::stand_back();
+            link.send(Msg::Cleaned(outcome.perform(work, prompt)))
+        });
         if worker.is_err() {
             m.busy = false;
             m.prompting = false;
