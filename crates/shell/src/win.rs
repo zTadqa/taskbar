@@ -322,6 +322,22 @@ pub fn destroy(h: isize) {
         let _ = DestroyWindow(hwnd(h));
     }
 }
+/// The program of a running copy that keeps its things in another folder than this one.
+pub fn elsewhere() -> Option<String> {
+    unsafe {
+        let mut h = HWND::default();
+        loop {
+            h = FindWindowExW(None, Some(h), HOST, None).ok()?;
+            let mut name = [0; 1024];
+            let n = GetWindowTextW(h, &mut name) as usize;
+            if name[..n] != *home() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                return smooth_platform::util::process_path(pid);
+            }
+        }
+    }
+}
 /// Make the thread that owns a window look at the list of events.
 pub fn nudge(h: isize) {
     unsafe {

@@ -114,16 +114,17 @@ Replacing a part of the system is only acceptable if it can never leave you with
 
 ## Getting it
 
-**With the settings of this version**, the way its maker uses it. Run this in PowerShell:
+Download [`Smooth-Setup.exe`](https://github.com/zTadqa/taskbar/releases/latest/download/Smooth-Setup.exe) and open it. That is all: it installs
+Smooth with the settings of this version, the way its maker uses it, starts it, and starts it with Windows from then on. No
+administrator rights are needed. The file is not signed, so Windows may warn about it the first time.
 
-```powershell
-irm https://raw.githubusercontent.com/zTadqa/taskbar/main/install.ps1 | iex
-```
+Settings from an earlier Smooth are kept beside the new ones as `config.before-<number>.toml`. Opening the setup again, or updating,
+never touches your settings.
 
-It installs the latest release and starts it. Settings from an earlier Smooth are replaced and kept beside the new ones as
-`config.before-<time>.toml`. If an AI assistant installs it for you, [AGENTS.md](AGENTS.md) tells it to do the same.
+The same from PowerShell: `irm https://raw.githubusercontent.com/zTadqa/taskbar/main/install.ps1 | iex`. If an AI assistant installs it for
+you, [AGENTS.md](AGENTS.md) tells it what to do.
 
-**Only the program**, for example to update and keep your own settings: download `smooth.exe` from the [latest release](https://github.com/zTadqa/taskbar/releases/latest). It is one file:
+**Only the program**, without installing: `smooth.exe` from the [latest release](https://github.com/zTadqa/taskbar/releases/latest). It is one file:
 
 ```
 smooth.exe --try        beside the Windows taskbar, no keys taken
@@ -131,15 +132,15 @@ smooth.exe              the real thing
 smooth.exe --install    copies it to your programs, with a shortcut
 ```
 
-The file is not signed, so Windows may warn about it the first time. To build it yourself, get [Rust](https://rustup.rs) and the
+To build it yourself, get [Rust](https://rustup.rs) and the
 Visual Studio C++ build tools, and run `cargo build --release`; the program is then in `target\release`.
 
-`--quit` ends it, and `--uninstall` (or *Installed apps* in Windows) removes it. Settings, to-dos and the rest live in
+`--quit` ends it. *Settings → About → Remove* (or *Installed apps* in Windows, or `--uninstall`) removes it after a question, with everything
+it keeps: settings, notes, lists and the start with Windows. Settings, to-dos and the rest live in
 `%LOCALAPPDATA%\Smooth`; `config.toml` can be edited by hand.
 
 A computer without settings starts with the ones in [`default.toml`](crates/core/src/default.toml), the way the maker of this version
-uses it. Pinned apps that are not installed are left out. `smooth.exe --install` leaves settings from before as they are; the
-command above starts over.
+uses it. Pinned apps that are not installed are left out. `smooth.exe --install` leaves settings from before as they are.
 
 *Settings → Notifications → Discord filter* lets only the servers you choose notify you, if you like even while Discord is on Do Not
 Disturb. For that Smooth reads the messages Discord keeps on this PC, and sends nothing anywhere.
@@ -148,7 +149,7 @@ Needs Windows 11 on x64. So far it has run on one build of Windows, 26300.
 
 **Updates** come from inside. When there is a new version, the pill says so; a click shows what is new, and *Update now* brings
 it. Smooth is back within a second or two, with a running timer still running. If the new version does not start, the old one takes its place
-again. Nothing is installed without that click. Looking is off at first; *Settings → About* has the switch.
+again. Nothing is installed without that click, and your settings stay. Looking by itself is off at first; *Settings → About* has the switch, and a button to look right away.
 
 ## What it costs
 

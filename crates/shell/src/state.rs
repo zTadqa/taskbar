@@ -249,6 +249,8 @@ pub enum Act {
     ClaudeSignIn,
     /// Ask for a new version now.
     LookForUpdate,
+    /// Asks first, in a program of its own that outlives this one.
+    RemoveSmooth,
     Update,
     ColorPicker,
     Quit,

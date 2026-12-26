@@ -1,7 +1,8 @@
 //! Everything written outside the data folder: starting with Windows, the installed copy, and
 //! the connection to Claude Code. All of it belongs to the current user and can be undone.
-use crate::win::{call, Call};
+use crate::win::{self, call, Call};
 use smooth_core::i18n::tr;
+use smooth_core::release::Version;
 use smooth_core::store::write_atomic;
 use smooth_core::APP;
 use smooth_platform::{apps, clean_task, taskbar, util};
@@ -67,6 +68,53 @@ fn stop(file: &Path) -> Done {
     Err(wrong(tr("Smooth is still running")))
 }
 
+/// Left in the registry once the settings that come along have been given to this computer.
+const GIVEN: &str = "SettingsGiven";
+
+/// A download by the name of `Smooth-Setup.exe` installs itself when it is opened.
+pub fn is_setup(exe: &Path) -> bool {
+    exe.file_stem().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("setup"))
+}
+pub fn opened_as_setup() -> bool {
+    is_setup(&exe())
+}
+
+/// Everything in one go: the program, the settings that come along, and a start with Windows. The second time it
+/// only brings the program up to date, and whatever was changed since stays.
+pub fn setup() -> Done {
+    if let Some(p) = win::elsewhere() {
+        // Two bars would fight over the same edge.
+        return Err(wrong(format!("{} {p}", tr("Smooth already runs from another folder. Quit it first:"))));
+    }
+    // It writes its settings when it leaves.
+    if let Some(pid) = call(Call::Quit) {
+        if !crate::guard::ended(pid, Duration::from_secs(10)) {
+            return Err(wrong(tr("Smooth is still running")));
+        }
+    }
+    let to = home().join("smooth.exe");
+    let there = util::reg_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion").and_then(|v| Version::parse(&v));
+    if to.is_file() && there > Some(Version::own()) {
+        // An old download must not undo the updates since.
+        return Command::new(&to).spawn().map(drop).map_err(wrong);
+    }
+    let first = util::reg_text(HKEY_CURRENT_USER, REMOVE, GIVEN).is_none();
+    if first {
+        put_aside(&util::data_dir().join("config.toml"), util::now()).map_err(wrong)?;
+        util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", to.display()))?;
+    }
+    install()?;
+    util::reg_set_text(HKEY_CURRENT_USER, REMOVE, GIVEN, env!("CARGO_PKG_VERSION"))
+}
+/// Settings from before make room, but are not lost.
+fn put_aside(config: &Path, now: i64) -> std::io::Result<()> {
+    match std::fs::rename(config, config.with_extension(format!("before-{now}.toml"))) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
 /// Copy this program to the user's programs, with a shortcut and an entry in Installed apps.
 pub fn install() -> Done {
     // Shortcuts are written by a COM object.
@@ -117,39 +165,53 @@ pub fn refresh() {
 /// Undo all of it. Settings and lists are deleted only when the user says so.
 pub fn uninstall() -> Done {
     let ask = |text: &str, kind| unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(APP), kind | MB_SETFOREGROUND) };
-    if ask(tr("Remove Smooth from this computer?"), MB_YESNO | MB_ICONQUESTION) != IDYES {
+    if ask(tr("Remove Smooth and everything it keeps on this computer? Your settings, notes and lists are deleted too. This cannot be undone."), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
         return Ok(());
     }
     if clean_task::installed() {
         clean_task::request(false)?;
     }
-    let to = home().join("smooth.exe");
-    call(Call::Quit);
-    std::thread::sleep(Duration::from_millis(1500));
+    // It writes its settings when it leaves, so nothing may be deleted before.
+    if let Some(pid) = call(Call::Quit) {
+        if !crate::guard::ended(pid, Duration::from_secs(10)) {
+            return Err(wrong(tr("Smooth is still running")));
+        }
+    }
     taskbar::restore();
     let _ = claude_undo();
     set_autostart(false)?;
     let _ = std::fs::remove_file(shortcut());
-    if exe() == to {
+    let (me, to, data) = (exe(), home().join("smooth.exe"), util::data_dir());
+    let own = is_own(&me, &to, &data);
+    if own {
         crate::update::clean();
     }
     util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE);
     // A folder chosen by a variable may hold more than our files.
-    let ours = std::env::var_os("SMOOTH_HOME").is_none() && util::data_dir().exists();
-    if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
-        let _ = std::fs::remove_dir_all(util::data_dir());
-    }
-    ask(tr("Smooth has been removed."), MB_OK | MB_ICONINFORMATION);
-    if exe() == to {
-        // A running program cannot delete itself, so a command does it a moment later:
-        // this one file, and its folder if nothing else is in it.
-        let line = format!("/C ping -n 4 127.0.0.1 >nul & del /q \"{}\" & rmdir \"{}\"", to.display(), home().display());
-        Command::new("cmd.exe").raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(wrong)?;
-    } else {
+    let kept = std::env::var_os("SMOOTH_HOME").is_none() && data.exists() && std::fs::remove_dir_all(&data).is_err();
+    if me != to {
         let _ = std::fs::remove_file(&to);
         let _ = std::fs::remove_dir(home());
     }
+    if own {
+        vanish(&me).map_err(wrong)?;
+    }
+    if kept {
+        return Err(wrong(format!("{} {}", tr("Some files could not be deleted:"), data.display())));
+    }
+    ask(tr("Smooth has been removed."), MB_OK | MB_ICONINFORMATION);
     Ok(())
+}
+/// The installed copy, or one with its data beside it. A download or a build is only borrowed to do the work.
+fn is_own(me: &Path, installed: &Path, data: &Path) -> bool {
+    me == installed || me.parent().is_some_and(|d| d.join("data") == data)
+}
+/// A running program cannot delete itself, so a command does it: this one file, and its folder if nothing else is in it.
+/// It tries for two minutes, as the last message may stay open for a while.
+fn vanish(me: &Path) -> std::io::Result<()> {
+    let (file, dir) = (me.display(), me.parent().unwrap_or(me).display());
+    let line = format!("/C for /L %i in (1,1,60) do @if exist \"{file}\" (ping -n 3 127.0.0.1 >nul & del /q \"{file}\") else (rmdir \"{dir}\" & exit)");
+    Command::new("cmd.exe").raw_arg(line).current_dir(std::env::temp_dir()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().map(drop)
 }
 
 pub fn failed(e: &Error) {
@@ -277,4 +339,65 @@ pub fn claude_line() {
         out += &format!(" · {} {:.0}%", if w.length < 86400 { "5h" } else { "7d" }, ai.shown("Claude", w.used / 100.0) * 100.0);
     }
     println!("{out}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_the_setup_installs_itself() {
+        for yes in ["Smooth-Setup.exe", "smooth-setup (1).exe"] {
+            assert!(is_setup(Path::new(yes)), "{yes}");
+        }
+        for no in ["smooth.exe", r"C:\Setup\smooth.exe", "smooth.old.exe", ""] {
+            assert!(!is_setup(Path::new(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn only_its_own_file_goes() {
+        let (to, data) = (Path::new(r"C:\P\Smooth\smooth.exe"), Path::new(r"C:\L\Smooth"));
+        assert!(is_own(to, to, data));
+        assert!(is_own(Path::new(r"D:\Mine\smooth.exe"), to, Path::new(r"D:\Mine\data")));
+        assert!(!is_own(Path::new(r"D:\Downloads\Smooth-Setup.exe"), to, data));
+    }
+
+    #[test]
+    fn a_file_vanishes_and_what_is_beside_it_stays() {
+        let base = std::env::temp_dir().join(format!("smooth vanish-{}", std::process::id()));
+        let (alone, shared) = (base.join("một mình"), base.join("shared"));
+        for d in [&alone, &shared] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("smooth.exe"), "x").unwrap();
+        }
+        std::fs::write(shared.join("other.txt"), "x").unwrap();
+        // Still in use at first, as after a real uninstall.
+        let held = { use std::os::windows::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).share_mode(1).open(alone.join("smooth.exe")).unwrap() };
+        vanish(&alone.join("smooth.exe")).unwrap();
+        vanish(&shared.join("smooth.exe")).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(alone.join("smooth.exe").exists());
+        drop(held);
+        for _ in 0..100 {
+            if !alone.exists() && !shared.join("smooth.exe").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!alone.exists() && !shared.join("smooth.exe").exists() && shared.join("other.txt").exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn settings_from_before_are_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("smooth-setup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        put_aside(&file, 7).unwrap();
+        std::fs::write(&file, "mine").unwrap();
+        put_aside(&file, 7).unwrap();
+        assert!(!file.exists());
+        assert_eq!(std::fs::read_to_string(dir.join("config.before-7.toml")).unwrap(), "mine");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

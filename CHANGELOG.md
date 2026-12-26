@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.6.1
+
+- `Smooth-Setup.exe`: open it and Smooth is installed, with the settings of this version, and starts with Windows.
+- *Settings → About → Remove* takes Smooth off the computer with everything it keeps: settings, notes, lists and the start with
+  Windows. It asks once. Uninstalling from Windows does the same; until now it left the settings unless told otherwise.
+
 ## 0.6.0
 
 - Discord and other programs that keep quiet during full-screen apps show their notifications again. Smooth no longer looks like one.

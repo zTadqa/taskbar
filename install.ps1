@@ -1,5 +1,5 @@
 # Installs the latest Smooth of this repository for the current user, with the settings that come along.
-# Settings that were there before are kept beside the new ones as config.before-<time>.toml.
+# Settings from before are kept beside the new ones as config.before-<number>.toml. Run again, it only updates the program.
 #   irm https://raw.githubusercontent.com/zTadqa/taskbar/main/install.ps1 | iex
 & {
     $ErrorActionPreference = 'Stop'
@@ -14,26 +14,14 @@
     Invoke-WebRequest $file.browser_download_url -OutFile $exe -UseBasicParsing
     if ("sha256:$((Get-FileHash $exe -Algorithm SHA256).Hash)" -ne $file.digest) { throw 'The download is damaged. Nothing was changed.' }
 
-    # A running Smooth writes its settings when it leaves, so it has to go first.
-    if (Get-Process smooth -ErrorAction SilentlyContinue) {
-        Start-Process $exe '--quit'
-        for ($i = 0; $i -lt 60 -and (Get-Process smooth -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
-        if (Get-Process smooth -ErrorAction SilentlyContinue) { throw 'Smooth is still running. Quit it and try again.' }
-    }
-
-    # Without this file Smooth starts with the settings built into it.
-    $config = Join-Path $env:LOCALAPPDATA 'Smooth\config.toml'
-    $kept = $null
-    if (Test-Path -LiteralPath $config) {
-        $kept = "config.before-$(Get-Date -Format yyyyMMdd-HHmmss).toml"
-        Rename-Item -LiteralPath $config $kept
-    }
-
-    # Not -Wait: that would also wait for the Smooth it starts.
-    $setup = Start-Process $exe '--install' -PassThru
+    # Quits a running Smooth, keeps settings from before aside the first time, installs and starts. Not -Wait: that would
+    # also wait for the Smooth it starts.
+    $setup = Start-Process $exe '--setup' -PassThru
+    $null = $setup.Handle
     $setup.WaitForExit()
-    if (-not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\Smooth\smooth.exe'))) { throw 'Smooth was not installed.' }
-
-    "Smooth $($release.tag_name) is installed, with the settings from the repository."
-    if ($kept) { "Your settings from before: $(Join-Path $env:LOCALAPPDATA "Smooth\$kept")" }
+    Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    if ($setup.ExitCode -ne 0) { throw 'Smooth was not installed.' }
+    "Smooth $($release.tag_name) is installed."
+    Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Smooth') -Filter 'config.before-*.toml' -ErrorAction SilentlyContinue |
+        ForEach-Object { "Settings from before: $($_.FullName)" }
 }

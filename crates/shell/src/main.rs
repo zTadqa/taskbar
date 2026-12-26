@@ -37,6 +37,7 @@ const HELP: &str = "smooth [option]
   --quit        end the running copy
   --restore     bring the Windows taskbar back
   --install     copy to your programs, with a shortcut
+  --setup       install with the settings that come along, and start with Windows
   --uninstall   remove that copy
   --version";
 
@@ -75,6 +76,7 @@ fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     smooth_core::i18n::set_polish(util::system_look().polish);
     match first {
+        "" if install::opened_as_setup() => end(install::setup()),
         "" | "--try" => run(first == "--try"),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
@@ -93,6 +95,7 @@ fn main() {
                 guard::ended(pid, Duration::from_secs(10));
             }
         }
+        "--setup" => end(install::setup()),
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),

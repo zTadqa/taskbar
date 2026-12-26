@@ -403,6 +403,12 @@ impl App {
                 crate::pick::colour(&self.link);
             }
             Act::Quit => self.quit(),
+            Act::RemoveSmooth => {
+                let started = std::env::current_exe().and_then(|e| std::process::Command::new(e).arg("--uninstall").spawn());
+                if let Err(e) = started {
+                    self.say(tr("That did not work"), &e.to_string());
+                }
+            }
             Act::RestartExplorer => util::thread("explorer", || {
                 let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
                 pids.dedup();
