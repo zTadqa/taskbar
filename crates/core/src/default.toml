@@ -1,0 +1,122 @@
+[general]
+language = "en"
+name = ""
+size = "normal"
+replace_taskbar = true
+win_key = true
+alt_tab = true
+win_tab = true
+media_keys = false
+clips_key = false
+clock = "h24"
+week_starts_monday = true
+welcomed = true
+updates = false
+
+[look]
+theme = "auto"
+glass = "live"
+tint = 0.62
+accent = "windows"
+font = ""
+style = "springy"
+speed = "normal"
+marquee = true
+album_colour = true
+animate = true
+gloss = true
+shadow = false
+rim = false
+
+[bar]
+edge = "bottom"
+order = [
+    "status",
+    "pill",
+    "apps",
+    "ai",
+]
+all_screens = true
+apps_on = "everywhere"
+floating_panels = true
+hide = "button"
+reserve_space = true
+icon_size = 26.0
+magnify = true
+memory = true
+middle_click_closes = false
+labels = true
+disk = "free"
+pins = [
+    "Microsoft.Windows.Explorer",
+    "com.google.gemini.windows",
+    "MSEdge",
+    "com.squirrel.Discord.Discord",
+    "OpenAI.Codex_2p2nqsd0c76g0!App",
+    "Claude_pzs8sxrjxfjjc!Claude",
+    "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+]
+hidden_apps = []
+tray_pins = []
+
+[bar.icons]
+
+[memory]
+parts = 231
+above = true
+percent = 90
+every = true
+minutes = 10
+shortcut = false
+
+[home]
+media = true
+timer = true
+stash = true
+todo = true
+notifications = true
+calendar = true
+focus_minutes = 25
+
+[weather]
+units = "celsius"
+
+[search]
+engine = "google"
+files = true
+recent = true
+all_apps = true
+
+[alerts]
+do_not_disturb = false
+place = "corner"
+codes = false
+seconds = 4
+agents = "off"
+shots = true
+muted = []
+
+[alerts.discord]
+only = false
+servers = []
+always = false
+
+[games]
+step_aside = false
+exes = []
+
+[feeds]
+github = ""
+calendars = []
+clipboard = false
+
+[ai]
+t3 = true
+codex = true
+sources = []
+number = "session"
+count = "left"
+detail = "rings"
+warn = true
+
+[ai.accounts]

@@ -2,6 +2,9 @@
 //! notification of its own while the user is on Do Not Disturb.
 use serde_json::Value;
 
+/// What Windows knows Discord by.
+pub const ID: &str = "com.squirrel.Discord.Discord";
+
 /// Seconds since 1970 that every id of Discord carries within.
 pub fn sent(id: &str) -> Option<i64> {
     Some(((id.parse::<u64>().ok()? >> 22) / 1000) as i64 + 1_420_070_400)

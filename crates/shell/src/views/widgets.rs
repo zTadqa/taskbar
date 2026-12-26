@@ -284,14 +284,14 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     q.h += 10.0;
     let mut h = q.cut_top(HEAD).inset(0.0, 1.0);
     h.h = 22.0;
-    // The program of that service lends its icon, if it is here.
+    // A picture of one's own comes first, then the two that are built in, then the icon of the program.
     let app = st.apps.iter().find(|a| a.name.eq_ignore_ascii_case(&p.maker)).or_else(|| st.apps.iter().find(|a| a.name.starts_with(&p.maker)));
     let icon = h.cut_left(22.0);
     let own = smooth_platform::util::data_dir().join("logos").join(format!("{}.png", p.maker.to_lowercase()));
     match app {
         _ if own.is_file() => ui.picture(&IconRef::File(own.to_string_lossy().into_owned()), icon),
+        _ if matches!(p.maker.as_str(), "Claude" | "Codex") => ui.picture_key(&format!("logo:{}", p.maker), icon),
         Some(a) => ui.picture(&IconRef::App(a.id.clone()), icon),
-        None if matches!(p.maker.as_str(), "Claude" | "Codex") => ui.picture_key(&p.maker, icon),
         None => letter(ui.p, &c, &p.maker, icon),
     }
     h.cut_left(9.0);

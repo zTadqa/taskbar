@@ -26,6 +26,11 @@ pub fn load(key: &str) -> Option<Pixels> {
     if let Some(p) = key.strip_prefix(FACE) {
         return image::load(p, 128).ok();
     }
+    match key {
+        "logo:Claude" => return image::decode(include_bytes!("logo-claude.png"), 0).ok(),
+        "logo:Codex" => return image::decode(include_bytes!("logo-codex.png"), 0).ok(),
+        _ => {}
+    }
     if key.starts_with("tray:") || key.is_empty() {
         return None;
     }

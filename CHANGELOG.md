@@ -3,11 +3,13 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
-## Unreleased
+## 0.6.0
 
 - Discord and other programs that keep quiet during full-screen apps show their notifications again. Smooth no longer looks like one.
-- Notifications of an app can be kept to some senders or places: `[alerts.only]` in `config.toml`, see the README.
-- Mentions on the Discord servers you name can appear even while Discord is on Do Not Disturb.
+- Settings → Notifications has a Discord filter: choose the servers that may notify you, also while Discord is on Do Not Disturb.
+- A new installation starts with the look and the settings of the maker of this version. Existing settings stay as they are.
+- AI limits shows the logos of Claude and Codex, also without their apps.
+- New versions come from this project instead of the original one.
 - The button that calls the bar back is almost twice as long, easier to hit with a trackpad.
 - Dark glass is brighter and easier to read, closer to clear liquid glass.
 - Panels open, close and follow the pointer without hitches, also while other programs keep the computer busy. On battery saver, over

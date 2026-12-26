@@ -39,6 +39,8 @@ pub enum Msg {
     Notes(os::notify::Event),
     /// Somebody calls on Discord, and Discord itself says nothing.
     Call(os::notify::Note),
+    /// Every Discord server there is to choose from.
+    Servers(Vec<String>),
     Tray(os::tray::Event),
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<(bool, Vec<os::stats::Process>)>),

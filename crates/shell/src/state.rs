@@ -460,6 +460,8 @@ pub struct State {
     pub screen: ScreenTime,
     pub accounts: Vec<Plan>,
     pub found: crate::jobs::Found,
+    /// Discord servers the user is on.
+    pub servers: Vec<String>,
     pub github: Vec<(Date, u8, u32)>,
     pub update: Update,
     pub wallpaper: Option<Rc<Bitmap>>,
@@ -551,6 +553,7 @@ impl State {
             screen: Default::default(),
             accounts: vec![],
             found: Default::default(),
+            servers: vec![],
             github: vec![],
             update: Update::default(),
             wallpaper: None,

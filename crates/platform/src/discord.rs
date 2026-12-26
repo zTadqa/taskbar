@@ -2,13 +2,12 @@
 use crate::notify::Note;
 use crate::sqlite::Db;
 use crate::Post;
-use smooth_core::discord::{ping, sent, Me, Ping};
+use smooth_core::discord::{ping, sent, Me, Ping, ID};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-/// What Windows knows Discord by.
-pub const ID: &str = "com.squirrel.Discord.Discord";
 /// How long Discord gets to tell about it itself.
 const PATIENCE: Duration = Duration::from_secs(3);
 /// After a break, for example while the PC slept, older ones are no news.
@@ -110,17 +109,34 @@ fn stores() -> Vec<(PathBuf, String)> {
     all.flatten().filter_map(|d| Some((d.path().join("cache.sqlite"), d.file_name().into_string().ok()?))).filter(|(f, u)| u.bytes().all(|b| b.is_ascii_digit()) && f.is_file()).collect()
 }
 
-/// Tell about everything that calls the user on these servers and that Discord itself keeps quiet about.
-pub fn watch(servers: Vec<String>, post: Post<Note>) {
-    if servers.is_empty() {
-        return;
-    }
+/// The names of all servers the user is on, in order.
+pub fn servers() -> Vec<String> {
+    let of = |f: PathBuf| Some(Db::open(&f)?.rows(c"SELECT v FROM guilds", 0)?.into_iter().filter_map(|r| smooth_core::discord::server(&r[0])).collect::<Vec<_>>());
+    let mut all: Vec<String> = stores().into_iter().filter_map(|s| of(s.0)).flatten().collect();
+    all.sort_by_key(|n| n.to_lowercase());
+    all.dedup();
+    all
+}
+
+/// Tell about everything that calls the user on the servers it is given, and that Discord itself keeps quiet about.
+/// Nothing is read while there are none.
+pub fn watch(post: Post<Note>) -> Sender<Vec<String>> {
+    let (tx, rx) = channel::<Vec<String>>();
     crate::util::thread("discord", move || {
+        let mut servers: Vec<String> = vec![];
         let mut all: Vec<Store> = vec![];
         let mut waiting: Vec<Waiting> = vec![];
         let mut seen: HashSet<String> = HashSet::new();
         let mut listed: Option<Instant> = None;
         loop {
+            if servers.is_empty() {
+                // What came in the meantime was not asked for.
+                (all, listed) = (vec![], None);
+                waiting.clear();
+                let Ok(v) = rx.recv() else { return };
+                servers = v;
+                continue;
+            }
             // Another account may have signed in.
             if listed.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                 listed = Some(Instant::now());
@@ -147,9 +163,14 @@ pub fn watch(servers: Vec<String>, post: Post<Note>) {
                 }
                 !due
             });
-            std::thread::sleep(Duration::from_millis(1500));
+            match rx.recv_timeout(Duration::from_millis(1500)) {
+                Ok(v) => servers = v,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(_) => return,
+            }
         }
     });
+    tx
 }
 
 #[cfg(test)]
@@ -161,7 +182,8 @@ mod tests {
     #[ignore]
     fn calls_are_told_about_once() {
         let (tx, rx) = std::sync::mpsc::channel();
-        watch(vec![std::env::var("SERVER").unwrap()], std::sync::Arc::new(move |n: Note| tx.send(n).unwrap()));
+        let names = watch(std::sync::Arc::new(move |n: Note| tx.send(n).unwrap()));
+        names.send(vec![std::env::var("SERVER").unwrap()]).unwrap();
         let end = Instant::now() + Duration::from_secs(14);
         while let Ok(n) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
             println!("told: {} | {} | {}", n.title, n.body, n.link.unwrap_or_default());
@@ -173,6 +195,7 @@ mod tests {
     #[ignore]
     fn the_store_on_this_pc_can_be_read() {
         let servers = [std::env::var("SERVER").unwrap()];
+        assert!(super::servers().contains(&servers[0]));
         for (file, user) in stores() {
             let t = Instant::now();
             let mut s = Store { file: file.clone(), user: user.clone(), row: Some(0) };

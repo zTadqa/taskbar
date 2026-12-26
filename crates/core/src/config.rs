@@ -275,11 +275,37 @@ pub struct Alerts {
     /// Screenshots wait in the pill for a moment, to be dragged somewhere.
     pub shots: bool,
     pub muted: Vec<String>,
-    /// Discord servers whose calls appear even on Do Not Disturb, read from what Discord keeps on this PC.
-    pub discord: Vec<String>,
-    /// By sender: words of which one has to be in the title before it appears, such as the name of a server.
-    /// Everything else still waits in the list.
-    pub only: BTreeMap<String, Vec<String>>,
+    pub discord: Discord,
+}
+
+/// What may appear of Discord. Everything else still waits in the list.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Discord {
+    /// Only what comes from these servers.
+    pub only: bool,
+    pub servers: Vec<String>,
+    /// Calls on them appear even on Do Not Disturb, read from what Discord keeps on this PC.
+    pub always: bool,
+}
+impl Discord {
+    /// Discord writes `Ada (#general, Server)`, with invisible marks around each name.
+    pub fn shows(&self, title: &str) -> bool {
+        let plain = |s: &str| s.replace(['\u{2068}', '\u{2069}'], "").trim().to_lowercase();
+        let title = plain(title);
+        !self.only || self.servers.iter().any(|s| title.ends_with(&format!(", {})", plain(s))))
+    }
+    /// The servers to look out for on Do Not Disturb.
+    pub fn watched(&self) -> &[String] {
+        if self.only && self.always { &self.servers } else { &[] }
+    }
+    pub fn switch(&mut self, server: &str) {
+        let had = self.servers.len();
+        self.servers.retain(|s| s != server);
+        if self.servers.len() == had {
+            self.servers.push(server.into());
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -393,14 +419,13 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { do_not_disturb: false, place: NotePlace::Corner, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![], discord: vec![], only: BTreeMap::new() }
+        Self { do_not_disturb: false, place: NotePlace::Corner, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![], discord: Discord::default() }
     }
 }
 impl Alerts {
     /// Whether a new one from this sender may appear.
     pub fn shows(&self, sender: &str, title: &str) -> bool {
-        let title = title.to_lowercase();
-        !self.muted.iter().any(|m| m == sender) && self.only.get(sender).is_none_or(|w| w.iter().any(|w| title.contains(&w.to_lowercase())))
+        !self.muted.iter().any(|m| m == sender) && (sender != crate::discord::ID || self.discord.shows(title))
     }
 }
 impl Games {
@@ -442,6 +467,9 @@ impl Ai {
         }
     }
 }
+/// What a computer without settings starts with.
+const NEW: &str = include_str!("default.toml");
+
 impl Config {
     /// One bad value must not throw away the whole file, so each section is read on its own.
     pub fn parse(text: &str) -> Config {
@@ -501,7 +529,7 @@ impl Config {
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
     }
     pub fn load(path: &Path) -> Config {
-        let Some(t) = crate::store::read(path) else { return Config::default() };
+        let Some(t) = crate::store::read(path) else { return Config::parse(NEW) };
         if t.parse::<toml::Table>().is_err() {
             // A slip made by hand would otherwise be lost for good with the next change.
             let _ = std::fs::copy(path, path.with_extension("broken.toml"));
@@ -527,14 +555,36 @@ mod tests {
     }
 
     #[test]
-    fn a_sender_can_be_kept_to_one_place() {
-        let c = Config::parse("[alerts]\nmuted = ['b']\n[alerts.only]\nchat = ['Quán Bay']");
-        let c = Config::parse(&toml::to_string_pretty(&c).unwrap()).alerts;
-        assert!(c.shows("chat", "\u{2068}Ada\u{2069} (\u{2068}#general\u{2069}, \u{2068}QUÁN bay\u{2069})"));
-        assert!(!c.shows("chat", "Ada (#general, Elsewhere)"));
-        assert!(!c.shows("chat", "Ada"));
-        assert!(c.shows("a", "Ada"));
-        assert!(!c.shows("b", "Quán Bay"));
+    fn discord_can_be_kept_to_some_servers() {
+        let mut c = Config::parse("[alerts]\nmuted = ['b']\n[alerts.discord]\nonly = true\nservers = ['Quán Bay']");
+        c = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        let a = &mut c.alerts;
+        let id = crate::discord::ID;
+        assert!(a.shows(id, "\u{2068}Ada\u{2069} (\u{2068}#general\u{2069}, \u{2068}QUÁN bay\u{2069})"));
+        for no in ["Ada (#general, Elsewhere)", "Ada", "Quán Bay (#general, Elsewhere)", "Ada (#general, Not Quán Bay)"] {
+            assert!(!a.shows(id, no), "{no}");
+        }
+        assert!(a.shows("a", "Ada") && !a.shows("b", "Ada"));
+        assert!(a.discord.watched().is_empty());
+        a.discord.always = true;
+        assert_eq!(a.discord.watched(), ["Quán Bay"]);
+        a.discord.switch("Quán Bay");
+        a.discord.switch("Other");
+        assert_eq!(a.discord.servers, ["Other"]);
+        // The choice is kept while everything may appear.
+        a.discord.only = false;
+        assert!(a.shows(id, "Ada") && a.discord.watched().is_empty());
+    }
+
+    #[test]
+    fn a_new_computer_starts_with_the_settings_that_come_along() {
+        let c = Config::load(Path::new(r"C:\no\such\config.toml"));
+        let t: toml::Table = NEW.parse().unwrap();
+        // Nothing in the file is misspelt, left out or repaired.
+        assert_eq!(t, c.text().unwrap().parse().unwrap());
+        assert!(c != Config::default());
+        assert!(c.general.name.is_empty() && c.alerts.discord == Discord::default());
+        assert!(c.bar.pins.iter().flatten().all(|p| !p.contains(":\\")));
     }
 
     #[test]

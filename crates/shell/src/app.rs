@@ -147,6 +147,8 @@ pub struct Services {
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
     pub notes: Sender<notify::Cmd>,
+    /// The servers to look out for.
+    pub discord: Sender<Vec<String>>,
     pub light: Sender<power::Cmd>,
     pub stats: Sender<Option<bool>>,
     pub clips: Sender<()>,
@@ -260,6 +262,8 @@ pub struct App {
     apps_again: Vec<u64>,
     /// About updates, from one run to the next.
     memory: Memory,
+    /// The first start on this computer, and its apps are not known yet.
+    fresh: bool,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
     quit: bool,
@@ -288,6 +292,7 @@ fn brightness(p: &os::image::Pixels, edge: Edge) -> f32 {
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
+        let fresh = !file("config.toml").exists();
         let cfg = Config::load(&file("config.toml"));
         let look = util::system_look();
         win::register()?;
@@ -309,6 +314,7 @@ impl App {
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net)),
             notes: notify::start(link.post(Msg::Notes)),
+            discord: os::discord::watch(link.post(Msg::Call)),
             light: power::brightness(link.post(Msg::Screens)),
             stats: jobs::stats(&link),
             clips: jobs::clips(&link),
@@ -379,6 +385,7 @@ impl App {
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            fresh,
             quit: false,
         };
         a.tidy();
@@ -390,7 +397,7 @@ impl App {
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
-        os::discord::watch(a.st.cfg.alerts.discord.clone(), a.link.post(Msg::Call));
+        let _ = a.to.discord.send(a.st.cfg.alerts.discord.watched().to_vec());
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
         let report = a.link.post(Msg::Cleaner);
         util::thread("memory task", move || report(os::clean_task::installed()));
@@ -1027,6 +1034,10 @@ impl App {
                 self.dirty |= topic::PRIVACY;
             }
             Msg::Notes(e) => self.notes(e),
+            Msg::Servers(v) => {
+                st.servers = v;
+                self.dirty |= topic::NOTES;
+            }
             Msg::Call(n) => {
                 if self.st.cfg.alerts.shows(&n.aumid, &n.title) {
                     self.toast(n);
@@ -1120,6 +1131,13 @@ impl App {
                     self.dirty |= topic::ICONS;
                 }
                 st.apps = v;
+                if std::mem::take(&mut self.fresh) {
+                    // The pins that come along are for programs this computer may not have.
+                    if let Some(p) = &mut st.cfg.bar.pins {
+                        p.retain(|id| st.apps.iter().any(|a| a.id == *id));
+                        self.unsaved.config = true;
+                    }
+                }
                 self.mend_pins();
                 self.windows();
                 self.refresh_search();
@@ -1980,6 +1998,8 @@ impl App {
                 }
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                let post = self.link.post(Msg::Servers);
+                util::thread("servers", move || post(os::discord::servers()));
             }
             _ => {}
         }
@@ -2388,6 +2408,9 @@ impl App {
         }
         if was.alerts.agents != now.alerts.agents {
             self.after(Tick::Agents, 0);
+        }
+        if was.alerts.discord.watched() != now.alerts.discord.watched() {
+            let _ = self.to.discord.send(now.alerts.discord.watched().to_vec());
         }
         if was.ai != now.ai {
             self.after(Tick::Limits, 0);
