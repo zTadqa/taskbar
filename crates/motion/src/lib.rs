@@ -115,6 +115,12 @@ impl Animated {
     pub fn set(&mut self, value: f32) {
         *self = Self { target: value, from: value, velocity: 0.0, instant: true, ..*self };
     }
+    /// Moved aside by `by` on its way to where it belongs. Returns where it is now, and how fast.
+    pub fn push(&mut self, now: Instant, by: f32, spring: Spring) -> (f32, f32) {
+        let (x, v) = self.at(now);
+        *self = Self { spring, from: x + by, velocity: v, target: self.target, start: now, instant: false };
+        (x + by, v)
+    }
     /// Head for `target`, keeping position and velocity. Returns the starting velocity.
     pub fn go(&mut self, now: Instant, target: f32, spring: Option<Spring>) -> f32 {
         let Some(spring) = spring else {

@@ -476,21 +476,76 @@ impl Glass {
     }
 }
 
+fn moving(c: &Compositor, s: Spring, from: f32, v: f32, target: f32) -> Result<SpringScalarNaturalMotionAnimation> {
+    let x = c.CreateSpringScalarAnimation()?;
+    x.SetDampingRatio(s.zeta)?;
+    x.SetPeriod(span(s.period()))?;
+    x.SetInitialValue(&single(from)?)?;
+    x.SetInitialVelocity(v)?;
+    x.SetFinalValue(&single(target)?)?;
+    x.SetStopBehavior(AnimationStopBehavior::SetToFinalValue)?;
+    Ok(x)
+}
+/// The height of a visual that is sent on again while it is still on its way, as by a turning wheel. Every step is a spring
+/// of its own and they add up: starting one spring over, even with its speed, stands still for a part of a frame each time.
+pub struct Flow {
+    props: CompositionPropertySet,
+    to: f32,
+    /// What is left of each step.
+    steps: [(HSTRING, Animated); 16],
+    next: usize,
+}
+impl Flow {
+    pub fn new(v: &impl Interface) -> Result<Flow> {
+        let v: Visual = v.cast()?;
+        let c = v.Compositor()?;
+        let props = c.CreatePropertySet()?;
+        props.InsertScalar(h!("to"), 0.0)?;
+        let steps = std::array::from_fn(|i| (HSTRING::from(format!("s{i}")), Animated::new(0.0)));
+        let mut sum = "p.to".to_string();
+        for (n, _) in &steps {
+            props.InsertScalar(n, 0.0)?;
+            sum += &format!("+p.{n}");
+        }
+        let x = c.CreateExpressionAnimationWithExpression(&HSTRING::from(sum))?;
+        x.SetReferenceParameter(h!("p"), &props)?;
+        v.StartAnimation(h!("Offset.Y"), &x)?;
+        Ok(Flow { props, to: 0.0, steps, next: 0 })
+    }
+    pub fn value(&self, now: Instant) -> f32 {
+        self.to + self.steps.iter().map(|s| s.1.value(now)).sum::<f32>()
+    }
+    pub fn go(&mut self, y: f32, spring: Option<Spring>, now: Instant) -> Result<()> {
+        let by = self.to - y;
+        self.to = y;
+        self.props.InsertScalar(h!("to"), y)?;
+        match spring {
+            Some(_) if by == 0.0 => {}
+            Some(s) => {
+                // The oldest one has as good as arrived.
+                let (name, a) = &mut self.steps[self.next];
+                let (from, v) = a.push(now, by, s);
+                self.props.StartAnimation(&*name, &moving(&self.props.Compositor()?, s, from, v, 0.0)?)?;
+                self.next = (self.next + 1) % self.steps.len();
+            }
+            None => {
+                for (name, a) in self.steps.iter_mut().filter(|s| !s.1.settled(now)) {
+                    self.props.InsertScalar(&*name, 0.0)?;
+                    put(&self.props, name, 0.0)?;
+                    a.set(0.0);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Run one number on a spring in the compositor, starting from where it is and how fast it moves.
 pub fn drive(c: &Compositor, props: &CompositionPropertySet, name: &HSTRING, a: &mut Animated, target: f32, spring: Option<Spring>, now: Instant) -> Result<()> {
     let from = a.value(now);
     let v = a.go(now, target, spring);
     match spring {
-        Some(s) if !a.settled(now) => {
-            let x = c.CreateSpringScalarAnimation()?;
-            x.SetDampingRatio(s.zeta)?;
-            x.SetPeriod(span(s.period()))?;
-            x.SetInitialValue(&single(from)?)?;
-            x.SetInitialVelocity(v)?;
-            x.SetFinalValue(&single(target)?)?;
-            x.SetStopBehavior(AnimationStopBehavior::SetToFinalValue)?;
-            props.StartAnimation(name, &x)
-        }
+        Some(s) if !a.settled(now) => props.StartAnimation(name, &moving(c, s, from, v, target)?),
         _ => {
             props.InsertScalar(name, target)?;
             put(props, name, target)

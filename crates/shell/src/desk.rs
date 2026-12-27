@@ -51,7 +51,13 @@ impl App {
         // Not everything that has happened to them has been reported yet.
         self.windows();
         let out: Vec<isize> = self.st.wins.iter().rev().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
-        if !out.is_empty() {
+        if self.st.called && self.st.away() {
+            // An app is already back over the desktop: the others only join it.
+            let back = self.st.all_back();
+            wins::bring_back(&back);
+            self.dirty |= topic::APPS | topic::ICONS;
+            self.after(Tick::Windows, 60);
+        } else if !out.is_empty() {
             self.st.put_away(out);
             self.veils(true);
             self.desk_to(Desk::Opening, self.sweep());
@@ -59,8 +65,7 @@ impl App {
             for s in &mut self.screens {
                 s.cover();
             }
-            self.st.left.clear();
-            let back = std::mem::take(&mut self.st.hidden);
+            let back = self.st.all_back();
             wins::bring_back(&back);
             self.dirty |= topic::APPS;
             self.desk_to(Desk::Return, SETTLE);
@@ -68,7 +73,7 @@ impl App {
     }
     /// A click on one of the apps in the slit. It comes over the desktop as from the bar; the others stay put away.
     pub fn bring(&mut self, id: &str) {
-        if self.run.hands_off || !matches!(self.desk, Desk::Rest | Desk::Closing) || !self.st.on_desktop() {
+        if self.run.hands_off || !matches!(self.desk, Desk::Rest | Desk::Closing) || !self.st.away() {
             return;
         }
         let back = self.st.call_back(id);

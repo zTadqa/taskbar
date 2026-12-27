@@ -338,7 +338,7 @@ const STEP: f32 = 22.0;
 /// Always painted as wide as it opens; the glass shows the middle of it.
 fn slit(ui: &mut Ui) {
     let (st, a) = (ui.st, ui.p.area());
-    let (out, open) = (st.on_desktop(), st.slit == Some(ui.ctx.monitor));
+    let (out, open) = (st.away(), st.slit == Some(ui.ctx.monitor));
     let black = rgb(0x05070b);
     match &st.wallpaper {
         Some(b) => ui.p.image(b, a, 0.0, 1.0),

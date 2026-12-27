@@ -100,7 +100,7 @@ pub fn topics(st: &State, w: &What) -> u32 {
         }
         What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY | RAM | LIMITS,
         // The wallpaper is already painted at full width. Only the row of waiting apps changes on hover.
-        What::Island(I::Desktop) => WALL | APPS | if st.on_desktop() { ICONS | SLIT } else { 0 },
+        What::Island(I::Desktop) => WALL | APPS | if st.away() { ICONS | SLIT } else { 0 },
         // Part of the status island.
         What::Island(I::Ai) => 0,
         What::Island(I::Tray) => TRAY | ICONS,

@@ -1569,7 +1569,11 @@ impl App {
         }
         st.attention.retain(|h| owner.contains_key(h));
         st.hidden.retain(|h| owner.contains_key(h));
+        let seen: Vec<isize> = st.wins.iter().rev().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        if self.desk == crate::desk::Desk::Rest {
+            st.gone_quiet(&seen);
+        }
         self.activated();
         if let Some(p) = &self.passing {
             if let Some(h) = self.st.wins.iter().find(|w| !w.minimized && !p.known.contains(&w.hwnd)).map(|w| w.hwnd) {

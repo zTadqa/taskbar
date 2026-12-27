@@ -5,7 +5,7 @@ use crate::state::{Act, Field, Quick, Slide, State, What};
 use crate::ui::moves::When;
 use crate::ui::{draw_sprite, growth, Ctx, Drawn, Live as Moving, Out, Spot, Sprite, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, go, scale, zoom};
+use smooth_compose::glass::{fade, go, scale, zoom, Flow};
 use smooth_compose::parts::{glide, hard_edges, slice, soft_edges, Caret, Finish, Frame, Lens, Marquee, Plate, Plates, Wave};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
@@ -174,6 +174,9 @@ struct Body {
     area: Rect,
     total: f32,
     scroll: f32,
+    /// Where the list and its handle are on their way there, in pixels.
+    at: Flow,
+    mark_at: Flow,
     out: Out,
 }
 
@@ -207,6 +210,7 @@ impl Body {
         rail.Children()?.InsertAtTop(&thumb.visual)?;
         inside.Children()?.InsertAtTop(&rail)?;
         host.Children()?.InsertAtTop(&clip)?;
+        let (at, mark_at) = (Flow::new(&scroller)?, Flow::new(&rail)?);
         Ok(Body {
             clip,
             clip_y: a.y - brim,
@@ -225,6 +229,8 @@ impl Body {
             area,
             total,
             scroll: 0.0,
+            at,
+            mark_at,
             out: Out::default(),
         })
     }
@@ -235,8 +241,11 @@ impl Body {
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let (k, tile) = (cx.scale, self.tile());
         let last = ((self.total / tile).ceil() as i32 - 1).max(0);
-        let from = (((self.scroll - tile * 0.5) / tile).floor() as i32).clamp(0, last);
-        let end = |extra: f32| (((self.scroll + self.area.h + extra) / tile).floor() as i32).clamp(0, last);
+        // What it is still gliding past stays painted, unless it leaps.
+        let seen = -self.at.value(Instant::now()) / k;
+        let seen = if self.leaps(seen, self.scroll) { self.scroll } else { seen };
+        let from = (((self.scroll.min(seen) - tile * 0.5) / tile).floor() as i32).clamp(0, last);
+        let end = |extra: f32| (((self.scroll.max(seen) + self.area.h + extra) / tile).floor() as i32).clamp(0, last);
         // Ask for the next strip's pictures as before. Its surfaces can wait for the first scroll.
         let ahead = end(tile * 0.5);
         let to = if self.scroll == 0.0 { end(BRIM) } else { ahead };
@@ -380,11 +389,11 @@ impl Body {
         // Clear of the edges, where everything fades. At the top the heading above it comes along.
         const EDGE: f32 = 24.0;
         if r.y < 60.0 {
-            self.go(cx, w, 0.0, spring)
+            self.go(cx, w, 0.0, spring, false)
         } else if r.y - EDGE < self.scroll {
-            self.go(cx, w, r.y - EDGE, spring)
+            self.go(cx, w, r.y - EDGE, spring, false)
         } else if r.bottom() + EDGE > self.scroll + self.area.h {
-            self.go(cx, w, r.bottom() + EDGE - self.area.h, spring)
+            self.go(cx, w, r.bottom() + EDGE - self.area.h, spring, false)
         } else {
             Ok(())
         }
@@ -392,8 +401,15 @@ impl Body {
     fn limit(&self) -> f32 {
         (self.total - self.area.h).max(0.0)
     }
+    /// Too far to see anything of the way.
+    fn leaps(&self, from: f32, to: f32) -> bool {
+        (from - to).abs() > self.tile() * 1.5
+    }
+    fn place(&mut self, k: f32, spring: Option<Spring>) -> Result<()> {
+        self.at.go(-(self.scroll * k).round(), spring, Instant::now())
+    }
     /// Put the mark on the right edge where the scrolling has got to.
-    fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
+    fn mark(&mut self, k: f32, spring: Option<Spring>) -> Result<()> {
         if self.limit() == 0.0 {
             return Ok(());
         }
@@ -404,18 +420,20 @@ impl Body {
             (true, false) => (self.area.w + 2.0, 4.0),
             _ => (self.area.w - 4.0, 3.0),
         };
-        self.thumb.go(px(rect(x, y, w, h), k), w / 2.0 * k, spring, Duration::ZERO)
+        self.thumb.go(px(rect(x, 0.0, w, h), k), w / 2.0 * k, spring, Duration::ZERO)?;
+        self.mark_at.go(y * k, spring, Instant::now())
     }
-    fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>) -> Result<()> {
+    /// `held`: somebody has the handle, so that is where the pointer is at once.
+    fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>, held: bool) -> Result<()> {
         let to = to.clamp(0.0, self.limit());
         if to == self.scroll {
             return Ok(());
         }
         self.scroll = to;
         self.paint(cx, w, false)?;
-        glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
+        self.place(cx.scale, spring)?;
         // Show for a moment where we are.
-        self.mark(cx.scale, spring)?;
+        self.mark(cx.scale, spring.filter(|_| !held))?;
         if self.steady {
             return Ok(());
         }
@@ -430,7 +448,7 @@ impl Body {
     fn resume(&mut self, cx: &Cx, w: &What, at: f32) -> Result<()> {
         self.scroll = at.clamp(0.0, self.limit());
         self.paint(cx, w, false)?;
-        glide(&self.scroller, 0.0, -(self.scroll * cx.scale).round(), None)?;
+        self.place(cx.scale, None)?;
         self.mark(cx.scale, None)
     }
 }
@@ -636,7 +654,7 @@ impl Page {
                     } else if let Some(old) = &was {
                         self.drop_part(&old.clip);
                         b.scroll = old.scroll.clamp(0.0, b.limit());
-                        glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
+                        b.place(k, None)?;
                     } else if quick && !fresh {
                         fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                     }
@@ -1181,7 +1199,7 @@ impl Page {
     pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
         match self.body.as_mut().filter(|b| b.limit() > 0.0) {
-            Some(b) => b.go(cx, w, b.scroll + by, spring).map(|_| true),
+            Some(b) => b.go(cx, w, b.scroll + by, spring, false).map(|_| true),
             None => Ok(false),
         }
     }
@@ -1198,7 +1216,10 @@ impl Page {
     pub fn drag(&mut self, cx: &Cx, w: &What, y: f32, grip: f32) -> Result<()> {
         let Some(b) = &mut self.body else { return Ok(()) };
         let to = scrolled(b.area.h, b.total, y - b.area.y - grip);
-        b.go(cx, w, to, None)
+        // A pixel of the handle is many of the list: a short glide takes the steps out of it.
+        let seen = -b.at.value(Instant::now()) / cx.scale;
+        let spring = cx.motion.feedback().map(|s| Spring::new(s.omega * 1.5, 1.0)).filter(|_| !b.leaps(seen, to));
+        b.go(cx, w, to, spring, true)
     }
     /// The scroll bar answers to the pointer.
     pub fn warm(&mut self, cx: &Cx, on: bool) -> Result<()> {

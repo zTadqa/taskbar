@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.1
+
+- Lists glide while you turn the wheel. Every notch used to stop them for a moment. Dragging the scroll bar of Start is smoother too.
+- Call one app back from the slit and the others stay in it behind the frosted glass. A click around them brings them back as well.
+- After Win+D the apps wait in the slit too, not only after a click on it.
+
 ## 0.7.0
 
 - A slit at the end of the bar opens the desktop: click it to put every window away, hold it to look for a moment. While the

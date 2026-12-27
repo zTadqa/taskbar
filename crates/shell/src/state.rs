@@ -439,8 +439,8 @@ pub struct State {
     pub active: isize,
     /// What the way to the desktop has put away, from the back to the front.
     pub hidden: Vec<isize>,
-    /// What stayed behind when only one app was called back.
-    pub left: Vec<isize>,
+    /// One app was called back alone; the others still wait.
+    pub called: bool,
     /// The screen where the pointer has opened the slit.
     pub slit: Option<isize>,
     pub attention: HashSet<isize>,
@@ -549,7 +549,7 @@ impl State {
             names: Default::default(),
             active: 0,
             hidden: vec![],
-            left: vec![],
+            called: false,
             slit: None,
             attention: Default::default(),
             agents: None,
@@ -708,22 +708,42 @@ impl State {
     pub fn on_desktop(&self) -> bool {
         !self.hidden.is_empty() && self.wins.iter().all(|w| w.minimized)
     }
-    /// These go behind the desktop, in front of what is still there.
+    /// These go behind the desktop.
     pub fn put_away(&mut self, out: Vec<isize>) {
-        let still = |h: &isize| !out.contains(h) && self.wins.iter().any(|w| w.hwnd == *h && w.minimized);
-        self.hidden = std::mem::take(&mut self.left).into_iter().filter(still).collect();
-        self.hidden.extend(out);
+        (self.hidden, self.called) = (out, false);
     }
-    /// The windows of one app that come back alone.
+    /// The last windows went some other way, as with Win+D: they wait in the slit too.
+    pub fn gone_quiet(&mut self, seen: &[isize]) {
+        if seen.is_empty() || !self.wins.iter().all(|w| w.minimized) {
+            return;
+        }
+        let gone: Vec<isize> = seen.iter().copied().filter(|h| self.still(h)).collect();
+        self.hidden.retain(|h| !gone.contains(h));
+        self.hidden.extend(gone);
+        self.called = false;
+    }
+    fn still(&self, h: &isize) -> bool {
+        self.wins.iter().any(|w| w.hwnd == *h && w.minimized)
+    }
+    /// Apps wait behind the desktop, and the slit brings them back.
+    pub fn away(&self) -> bool {
+        self.on_desktop() || self.called && self.hidden.iter().any(|h| self.still(h))
+    }
+    /// Everything that still waits comes back.
+    pub fn all_back(&mut self) -> Vec<isize> {
+        self.called = false;
+        std::mem::take(&mut self.hidden)
+    }
+    /// The windows of one app come back alone.
     pub fn call_back(&mut self, id: &str) -> Vec<isize> {
         let (back, left) = std::mem::take(&mut self.hidden).into_iter().partition(|h| self.owner.get(h).is_some_and(|o| o == id));
-        self.left = left;
+        (self.hidden, self.called) = (left, true);
         back
     }
     /// The apps that come back, the last used first.
     pub fn waiting(&self) -> Vec<&str> {
         let mut out: Vec<&str> = vec![];
-        for id in self.hidden.iter().rev().filter_map(|h| self.owner.get(h)) {
+        for id in self.hidden.iter().rev().filter(|h| self.still(h)).filter_map(|h| self.owner.get(h)) {
             if out.len() < 3 && !out.contains(&id.as_str()) {
                 out.push(id);
             }
@@ -819,7 +839,7 @@ impl State {
 mod tests {
     use super::*;
     #[test]
-    fn one_app_comes_back_and_the_others_wait_for_the_next_time() {
+    fn one_app_comes_back_and_the_others_stay_behind_the_glass() {
         let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
         let mut st = State::new(Default::default(), look);
         for (hwnd, app) in [(1, "a"), (2, "b"), (3, "a"), (4, "c")] {
@@ -827,13 +847,25 @@ mod tests {
             st.wins.push(os::wins::Win { hwnd, title: app.into(), aumid: app.into(), exe: String::new(), pid: 1, minimized: true, monitor: 1, size: (800, 600) });
         }
         st.put_away(vec![1, 2, 3, 4]);
+        assert_eq!(st.waiting(), ["c", "a", "b"]);
         assert_eq!(st.call_back("a"), [1, 3]);
-        assert!(!st.on_desktop());
+        st.wins.iter_mut().filter(|w| w.hwnd % 2 == 1).for_each(|w| w.minimized = false);
+        assert!(!st.on_desktop() && st.away());
+        assert_eq!(st.waiting(), ["c", "b"]);
         // One of the others was opened from the bar in the meantime.
         st.wins[1].minimized = false;
-        st.put_away(vec![1, 3, 2]);
-        assert_eq!(st.hidden, [4, 1, 3, 2]);
-        assert!(st.left.is_empty());
+        assert_eq!(st.waiting(), ["c"]);
+        st.wins[3].minimized = false;
+        assert!(!st.away());
+        st.put_away(vec![1, 2]);
+        assert!(!st.called);
+        // Win+D instead of the slit.
+        st.hidden.clear();
+        st.gone_quiet(&[1, 4]);
+        assert!(!st.away());
+        st.wins.iter_mut().for_each(|w| w.minimized = true);
+        st.gone_quiet(&[2, 4]);
+        assert_eq!((st.away(), st.waiting()), (true, vec!["c", "b"]));
     }
     #[test]
     fn missing_shortcut_icon_asks_for_the_executable_only_after_a_miss() {
