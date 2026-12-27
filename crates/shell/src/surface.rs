@@ -843,9 +843,9 @@ impl Page {
             let was = old.remove(&s.key);
             let fresh = was.is_none();
             let mut live = was.unwrap_or_else(|| Live { sprite: s.clone(), pic: None, target: None, dot: None });
-            let q = if let Drawn::Card(_, q) = s.draw { (q * k).min(r.h / 2.0) } else { r.h / 2.0 };
+            let q = r.h / 2.0;
             match &s.draw {
-                Drawn::Dot(col) | Drawn::Card(col, _) => {
+                Drawn::Dot(col) => {
                     if live.dot.is_none() {
                         let f = Frame::new(cx.gfx, (self.size.w * 4.0, self.size.h * 2.0), 0.0, *col)?;
                         kids.InsertAtBottom(&f.visual)?;

@@ -157,8 +157,6 @@ pub enum Drawn {
     /// Name to take a letter from while there is no icon.
     Letter(String),
     Dot(Color),
-    /// Something flat behind a picture, with corners of this radius.
-    Card(Color, f32),
     /// Misted glass over the desktop: of the apps behind it only their colours come through.
     Mist(Option<Rc<Bitmap>>, Vec<Rc<Bitmap>>),
     /// The mark of Start.
@@ -177,7 +175,6 @@ impl PartialEq for Drawn {
             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
-            (Drawn::Card(a, x), Drawn::Card(b, y)) => a == b && x == y,
             (Drawn::Mark, Drawn::Mark) => true,
             (Drawn::Mist(w, a), Drawn::Mist(v, b)) => w.as_ref().map(Rc::as_ptr) == v.as_ref().map(Rc::as_ptr) && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b)),
             (Drawn::Folder(a), Drawn::Folder(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b)),
@@ -594,7 +591,6 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
-        Drawn::Card(col, q) => p.fill(r, *q, *col),
         Drawn::Mist(wall, apps) => p.rounded(r, r.w / 2.0, || {
             let night = smooth_core::color::rgb(0x0b141c);
             p.fill(r, 0.0, night);

@@ -8,8 +8,10 @@ use std::time::Duration;
 
 /// Holding the slit this long only shows the desktop, until it is let go.
 pub const HOLD: u64 = 220;
-/// What the windows need to be out of sight, or painted again, behind the open desktop.
+/// What the windows need to be out of sight behind the open desktop.
 const SETTLE: u64 = 180;
+/// What they need to be painted again. Large programs take a quarter of a second, and are black until then.
+const PAINT: u64 = 280;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Desk {
@@ -54,32 +56,35 @@ impl App {
         if self.st.called && self.st.away() {
             // An app is already back over the desktop: the others only join it.
             let back = self.st.all_back();
-            wins::bring_back(&back);
-            self.dirty |= topic::APPS | topic::ICONS;
-            self.after(Tick::Windows, 60);
+            self.come_back(&back, &out);
         } else if !out.is_empty() {
             self.st.put_away(out);
             self.veils(true);
             self.desk_to(Desk::Opening, self.sweep());
         } else if !self.st.hidden.is_empty() {
-            for s in &mut self.screens {
-                s.cover();
-            }
             let back = self.st.all_back();
-            wins::bring_back(&back);
-            self.dirty |= topic::APPS;
-            self.desk_to(Desk::Return, SETTLE);
+            self.come_back(&back, &[]);
         }
+    }
+    /// These windows come back, out of sight until they are painted: a window that has just been called is black at first.
+    /// `seen` are those that are there already, the front one last.
+    fn come_back(&mut self, back: &[isize], seen: &[isize]) {
+        for s in &mut self.screens {
+            s.cover(seen);
+        }
+        wins::bring_back(back);
+        self.dirty |= topic::APPS | topic::ICONS;
+        self.desk_to(Desk::Return, PAINT);
     }
     /// A click on one of the apps in the slit. It comes over the desktop as from the bar; the others stay put away.
     pub fn bring(&mut self, id: &str) {
         if self.run.hands_off || !matches!(self.desk, Desk::Rest | Desk::Closing) || !self.st.away() {
             return;
         }
+        self.windows();
+        let seen: Vec<isize> = self.st.wins.iter().rev().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
         let back = self.st.call_back(id);
-        wins::bring_back(&back);
-        self.dirty |= topic::APPS | topic::ICONS;
-        self.after(Tick::Windows, 60);
+        self.come_back(&back, &seen);
     }
     /// The slit has been held long enough.
     pub fn peek(&mut self) {

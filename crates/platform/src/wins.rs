@@ -359,14 +359,9 @@ pub fn bring_back(list: &[isize]) {
         front(*h);
     }
 }
-/// The window that draws the desktop, and its corner.
-pub fn desktop() -> (isize, i32, i32) {
-    unsafe {
-        let h = GetShellWindow();
-        let mut r = RECT::default();
-        let _ = GetWindowRect(h, &mut r);
-        (id(h), r.left, r.top)
-    }
+/// The window that draws the desktop.
+pub fn desktop() -> isize {
+    unsafe { id(GetShellWindow()) }
 }
 pub fn close(h: isize) {
     unsafe {

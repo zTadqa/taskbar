@@ -1,4 +1,4 @@
-//! The desktop itself, live, over everything on a screen and seen only through an opening that grows and shrinks.
+//! The desktop itself, or what has been over it, live, above everything on a screen and seen only through an opening that grows and shrinks.
 use crate::thumbs::{send, shared};
 use smooth_motion::{Animated, Spring};
 use smooth_shapes::Rect;
@@ -7,13 +7,14 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows_numerics::Matrix3x2;
 
 pub struct Veil {
     dev: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     clip: IDCompositionRectangleClip,
-    id: isize,
+    ids: Vec<isize>,
     /// Left, top, right, bottom and the radius of the opening, in pixels of our window.
     at: [Animated; 5],
 }
@@ -23,39 +24,43 @@ fn numbers(r: Rect, radius: f32) -> [f32; 5] {
 }
 
 impl Veil {
-    /// `desktop`: the window that draws the desktop, whose corner is at `corner` in pixels of ours, `win`.
-    pub fn new(win: isize, desktop: isize, corner: (i32, i32), open: Rect, radius: f32) -> Result<Veil> {
-        let (win, desktop) = (HWND(win as _), HWND(desktop as _));
+    /// `shows`: the window that draws the desktop, then those over it, the front one last. The corner of ours, `win`, is at
+    /// `corner` on the desktop.
+    pub fn new(win: isize, shows: &[isize], corner: (i32, i32), open: Rect, radius: f32) -> Result<Veil> {
+        let win = HWND(win as _);
         let make = shared().ok_or(Error::from_hresult(E_NOTIMPL))?;
         unsafe {
             let dev: IDCompositionDesktopDevice = DCompositionCreateDevice2(None)?;
             let target = dev.CreateTargetForHwnd(win, true)?;
-            let plain = DwmRegisterThumbnail(win, desktop)?;
-            let size = DwmQueryThumbnailSourceSize(plain);
-            let _ = DwmUnregisterThumbnail(plain);
-            let size = size?;
-            let whole = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
-            let p = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY,
-                rcDestination: whole,
-                rcSource: whole,
-                opacity: 255,
-                fVisible: true.into(),
-                ..Default::default()
-            };
             let (page, clip) = (dev.CreateVisual()?, dev.CreateRectangleClip()?);
             page.SetClip(&clip)?;
             target.SetRoot(&page)?;
-            let (mut v, mut id) = (std::ptr::null_mut(), 0isize);
-            make(win, desktop, 2, &p, dev.as_raw(), &mut v, &mut id).ok()?;
-            if v.is_null() {
-                return Err(E_POINTER.into());
+            // From here on dropping it lets the pictures go.
+            let mut veil = Veil { dev, _target: target, clip, ids: vec![], at: numbers(open, radius).map(Animated::new) };
+            for source in shows.iter().map(|h| HWND(*h as _)) {
+                // The shared picture is of the whole window with its invisible edges, though the size DWM tells leaves them out.
+                let mut at = RECT::default();
+                GetWindowRect(source, &mut at)?;
+                let whole = RECT { left: 0, top: 0, right: at.right - at.left, bottom: at.bottom - at.top };
+                let p = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY,
+                    rcDestination: whole,
+                    rcSource: whole,
+                    opacity: 255,
+                    fVisible: true.into(),
+                    ..Default::default()
+                };
+                let (mut v, mut id) = (std::ptr::null_mut(), 0isize);
+                make(win, source, 2, &p, veil.dev.as_raw(), &mut v, &mut id).ok()?;
+                if v.is_null() {
+                    return Err(E_POINTER.into());
+                }
+                veil.ids.push(id);
+                let picture: IDCompositionVisual2 = IUnknown::from_raw(v).cast()?;
+                picture.SetTransform2(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: (at.left - corner.0) as f32, M32: (at.top - corner.1) as f32 })?;
+                // Without another to go by, `false` puts it above those that are there.
+                page.AddVisual(&picture, false, None)?;
             }
-            // From here on dropping it lets the picture go.
-            let mut veil = Veil { dev, _target: target, clip, id, at: numbers(open, radius).map(Animated::new) };
-            let picture: IDCompositionVisual2 = IUnknown::from_raw(v).cast()?;
-            picture.SetTransform2(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: corner.0 as f32, M32: corner.1 as f32 })?;
-            page.AddVisual(&picture, false, None)?;
             veil.put(open, radius)?;
             Ok(veil)
         }
@@ -115,7 +120,9 @@ impl Veil {
 impl Drop for Veil {
     fn drop(&mut self) {
         unsafe {
-            let _ = DwmUnregisterThumbnail(self.id);
+            for id in &self.ids {
+                let _ = DwmUnregisterThumbnail(*id);
+            }
         }
     }
 }

@@ -348,15 +348,12 @@ fn slit(ui: &mut Ui) {
         // The same pictures in both places: a column at rest, dealt out in a row as the slit opens.
         let ids = st.waiting();
         let n = ids.len() as f32;
-        let (size, card) = (12.0, Drawn::Card(black.alpha(0.78), 5.0));
+        let size = if open { 16.0 } else { 12.0 };
         for (i, id) in ids.into_iter().enumerate() {
             let from = i as f32 - (n - 1.0) / 2.0;
             let (x, y) = if open { (a.cx() + from * STEP, a.cy() + 1.0) } else { (a.cx(), a.cy() + from * 14.0) };
-            let around = if open { 20.0 } else { size };
-            let at = |s: f32| rect(x - s / 2.0, y - s / 2.0, s, s);
             let draw = st.icon(id).map_or_else(|| Drawn::Letter(st.app_name(id)), |b| Drawn::Icon(b, 1.0));
-            ui.out.sprites.push(Sprite { key: id.into(), r: at(size), draw, magnify: false });
-            ui.out.sprites.push(Sprite { key: format!("card:{id}"), r: at(around), draw: card.clone(), magnify: false });
+            ui.out.sprites.push(Sprite { key: id.into(), r: rect(x - size / 2.0, y - size / 2.0, size, size), draw, magnify: false });
         }
         if !open {
             // The apps wait behind it. Last, so it is over the others.

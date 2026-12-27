@@ -3,6 +3,11 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.4
+
+- An app called back from the slit no longer flashes black: it is painted out of sight, and then what was there closes into the slit.
+- The apps in the slit lie straight on the desktop, without a dark card behind each, and are a little larger.
+
 ## 0.7.3
 
 - New versions come from github.com/zTadqa/taskbar, which is now public. The other page is gone.

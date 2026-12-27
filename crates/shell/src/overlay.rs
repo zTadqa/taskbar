@@ -1074,11 +1074,11 @@ impl Overlay {
     fn slit(&self) -> Rect {
         px(self.island(Island::Desktop).unwrap_or_else(|| rect(self.ctx.w / 2.0, self.ctx.h - views::bar::H, 0.0, views::bar::H)), self.scale)
     }
-    fn hang(&mut self, open: Rect, radius: f32) {
+    fn hang(&mut self, over: &[isize], open: Rect, radius: f32) {
         self.uncover();
         let Ok(win) = win::veil(self.m.x, self.m.y, self.m.w, self.m.h) else { return };
-        let (desktop, x, y) = smooth_platform::wins::desktop();
-        match Veil::new(win, desktop, (x - self.m.x, y - self.m.y), open, radius) {
+        let shows: Vec<isize> = std::iter::once(smooth_platform::wins::desktop()).chain(over.iter().copied()).collect();
+        match Veil::new(win, &shows, (self.m.x, self.m.y), open, radius) {
             Ok(v) => {
                 self.veil = Some((v, win));
                 win::visible(win, true);
@@ -1093,7 +1093,7 @@ impl Overlay {
     pub fn unveil(&mut self, open: bool, motion: Motion) {
         let (slit, round) = (self.slit(), views::bar::SLIT_ROUND * self.scale);
         if open && self.veil.is_none() {
-            self.hang(slit, round);
+            self.hang(&[], slit, round);
         }
         let all = rect(0.0, 0.0, self.m.w as f32, self.m.h as f32);
         let (to, radius) = if open { (all, 0.0) } else { (slit, round) };
@@ -1101,9 +1101,9 @@ impl Overlay {
             let _ = v.go(to, radius, motion.sink());
         }
     }
-    /// All of the desktop at once.
-    pub fn cover(&mut self) {
-        self.hang(rect(0.0, 0.0, self.m.w as f32, self.m.h as f32), 0.0);
+    /// Everything stays as it looks now, the desktop with these windows over it, the front one last, whatever happens behind it.
+    pub fn cover(&mut self, over: &[isize]) {
+        self.hang(over, rect(0.0, 0.0, self.m.w as f32, self.m.h as f32), 0.0);
     }
     pub fn uncover(&mut self) {
         if let Some((v, win)) = self.veil.take() {
