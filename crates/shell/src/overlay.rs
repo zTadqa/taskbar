@@ -1,6 +1,7 @@
 //! One screen: its two windows, the islands and whatever is open above them.
 use crate::button::{self, Handle};
 use crate::clips::Flight;
+use crate::desktops::Landing as DesktopLanding;
 use crate::layout;
 use crate::state::*;
 use crate::surface::{px, Cx, Place, Surface};
@@ -9,6 +10,7 @@ use crate::views;
 use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
+use smooth_compose::thumbs::{Screen, Source, Stack};
 use smooth_compose::veil::Veil;
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
 use smooth_core::button::Button;
@@ -156,6 +158,10 @@ pub struct Overlay {
     wall: Option<Layer>,
     lens: Lens,
     thumbs: Thumbs,
+    stack: Option<Stack>,
+    rack: Option<crate::rack::Rack>,
+    ready: Option<crate::rack::Rack>,
+    pub landing: Option<DesktopLanding>,
     pending_thumbs: Option<(Instant, Vec<(isize, Rect)>)>,
     strip: Option<Strip>,
     pub bar: Vec<(Island, Surface)>,
@@ -196,6 +202,8 @@ pub struct Overlay {
     hide_at: Option<Instant>,
     /// The desktop over everything but the bar, and the window it is in.
     veil: Option<(Veil, isize)>,
+    /// Reuse only the empty, hidden window. Pictures and targets go with the veil.
+    spare_veil: Option<isize>,
 }
 
 impl Overlay {
@@ -234,6 +242,10 @@ impl Overlay {
             wall: None,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
+            stack: None,
+            rack: None,
+            ready: None,
+            landing: None,
             pending_thumbs: None,
             strip: None,
             bar: vec![],
@@ -262,6 +274,7 @@ impl Overlay {
             kept_off: false,
             hide_at: None,
             veil: None,
+            spare_veil: None,
         };
         win::visible(show, true);
         win::visible(input, true);
@@ -298,6 +311,7 @@ impl Overlay {
             None => Backdrop::Live,
         };
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
+        self.prepare_fold(st, motion);
         if let Some(h) = self.handle.take() {
             self.bars.Children()?.Remove(&h.glass.root)?;
         }
@@ -323,6 +337,18 @@ impl Overlay {
             }
         }
         Ok(())
+    }
+
+    pub fn prepare_fold(&mut self, st: &State, motion: Motion) {
+        self.ready = None;
+        if self.rack.is_none() && st.cfg.general.win_tab {
+            let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+            self.ready = crate::rack::Rack::prepare(&cx).ok();
+            if let Some(rack) = &mut self.ready {
+                let size = (self.m.w as f32, self.m.h as f32);
+                rack.controls = Surface::blank(&cx, &self.style, size, &What::Switcher, rack.layout.sheet, (0.5, 0.5)).ok().map(Box::new);
+            }
+        }
     }
 
     /// Keep maximised windows off the bar.
@@ -470,6 +496,7 @@ impl Overlay {
         let rect_of = |p: &Panel| {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             match &p.what {
+                What::Switcher => layout::switcher(st, cx.ctx, s),
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, 9.0),
@@ -477,25 +504,55 @@ impl Overlay {
                 _ => layout::above(st, cx.ctx, p.from, s, 10.0),
             }
         };
+        let win_tab = st.switch_mode == SwitchMode::WinTab && panel.as_ref().is_some_and(|p| p.what == What::Switcher);
+        let entering = win_tab && self.rack.as_ref().is_none_or(|r| r.closing.is_some());
+        let turning = win_tab && self.rack.as_ref().is_some_and(|r| r.layout.open != st.desktops.shown);
+        if win_tab {
+            if self.rack.is_none() {
+                let rack = match self.ready.take() {
+                    Some(r) => r,
+                    None => crate::rack::Rack::new(&cx)?,
+                };
+                // Under the bar, which stays in sight.
+                self.bars.Parent()?.Children()?.InsertAtBottom(&rack.root)?;
+                self.rack = Some(rack);
+            }
+            self.rack.as_mut().unwrap().place(&cx, dirty, entering, false)?;
+        } else if let Some(rack) = &mut self.rack {
+            let unfold = match self.landing {
+                Some(DesktopLanding::New) => false,
+                Some(_) => true,
+                None => st.desktops.here(),
+            };
+            rack.close(self.scale, unfold)?;
+        }
+        let mut recalled = false;
         let slots = [(&mut self.pop, floating(&panel, false), edge), (&mut self.sheet, floating(&panel, true), (0.5, 0.5)), (&mut self.menu, menu, (0.0, 0.0)), (&mut self.tip, tip, edge)];
         for (slot, want, anchor) in slots {
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
-                    let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
+                    let jump = p.what == What::Switcher || matches!(p.what, What::Menu(_)) && s.what != p.what;
                     s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| s.what == p.what).or(motion.panel()) })?;
                 }
                 (None, Some(p)) => {
                     let r = rect_of(&p);
                     // Start called back while it is still on its way out.
-                    let back = self.leaving.iter().position(|(s, _)| p.what == What::Start && s.what == p.what);
+                    let back = self.leaving.iter().position(|(s, _)| (p.what == What::Start || win_tab && p.what == What::Switcher) && s.what == p.what);
                     let s = if let Some(n) = back {
                         let mut s = self.leaving.remove(n).0;
                         s.page.clear_highlights();
                         s.update(&cx, &p.what, r, dirty, None)?;
                         s
                     } else {
-                        let s = Surface::new(&cx, &self.style, size, &p.what, r, anchor)?;
+                        let prepared = self.rack.as_mut().filter(|_| win_tab && p.what == What::Switcher).and_then(|rack| rack.controls.take());
+                        let s = if let Some(mut s) = prepared {
+                            s.page.clear_highlights();
+                            s.update(&cx, &p.what, r, views::topic::ALL, None)?;
+                            *s
+                        } else {
+                            Surface::new(&cx, &self.style, size, &p.what, r, anchor)?
+                        };
                         self.panels.Children()?.InsertAtTop(&s.glass.root)?;
                         s
                     };
@@ -505,7 +562,15 @@ impl Overlay {
                         _ => (p.from.cx(), if bottom { r.bottom() } else { r.y }),
                     };
                     let time = if p.what == What::Switcher { motion.popover().mul_f32(0.6) } else { motion.popover() };
-                    if p.what == What::Start {
+                    if win_tab && p.what == What::Switcher && back.is_some() && !turning {
+                        s.glass.recall(Duration::from_millis(if motion.reduced { 65 } else { 95 }))?;
+                        recalled = true;
+                    } else if p.what == What::Switcher && (win_tab || motion.reduced) {
+                        s.glass.show()?;
+                        if motion.reduced {
+                            smooth_compose::glass::fade(&s.glass.root, Some(0.0), 1.0, Duration::from_millis(65), Duration::ZERO)?;
+                        }
+                    } else if p.what == What::Start {
                         s.glass.unfold((p.from.cx() * self.scale, p.from.cy() * self.scale), SMALL, motion.panel(), motion.content_in())?;
                     } else {
                         s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time)?;
@@ -514,7 +579,9 @@ impl Overlay {
                 }
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
-                    if s.what == What::Start {
+                    if s.what == What::Switcher && (self.rack.is_some() || motion.reduced) {
+                        s.glass.fade_out(Duration::from_millis(95))?;
+                    } else if s.what == What::Start {
                         s.glass.fold(SMALL, motion.retreat(), motion.popover())?;
                     } else {
                         s.glass.pop_out(motion.popover().mul_f32(0.8))?;
@@ -528,17 +595,28 @@ impl Overlay {
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {
             // The picture of the chosen window grows with its tile.
-            let up = self.sheet.as_ref().filter(|s| !s.page.out.thumbs.is_empty()).and_then(|s| {
+            let up = self.sheet.as_ref().filter(|s| s.what == What::Switcher).and_then(|s| {
                 let r = s.page.out.chosen?.0;
                 Some((px(r.offset(s.rect.x, s.rect.y), self.scale), crate::ui::growth(r)))
             });
-            // With reduced motion the first show commits immediately. Give it the selection first.
-            if motion.reduced {
-                self.thumbs.raise(up, None);
+            if (entering || turning) && !recalled {
+                let s = self.sheet.as_ref().unwrap();
+                if !motion.reduced {
+                    smooth_compose::glass::fade(&s.glass.root, Some(0.), 1., Duration::from_millis(150), Duration::from_millis(if turning { 70 } else { 25 }))?;
+                    s.page.land(st, self.scale, turning)?;
+                } else if turning {
+                    smooth_compose::glass::fade(&s.glass.root, Some(0.), 1., Duration::from_millis(65), Duration::ZERO)?;
+                }
             }
-            self.pictures(motion);
-            if !motion.reduced {
-                self.thumbs.raise(up, motion.pop());
+            if !self.layers(st, motion, win_tab && !motion.reduced, entering && !motion.reduced, turning, up)? {
+                // With reduced motion the first show commits immediately. Give it the selection first.
+                if motion.reduced {
+                    self.thumbs.raise(up, None);
+                }
+                self.pictures(motion);
+                if !motion.reduced {
+                    self.thumbs.raise(up, motion.pop());
+                }
             }
         }
         self.button_view(st, motion)?;
@@ -664,7 +742,7 @@ impl Overlay {
         if self.cargo.is_some() {
             self.pending_thumbs = None;
             let list = self.wanted_pictures();
-            self.thumbs.show(&list, crate::ui::SHOT * self.scale);
+            self.thumbs.show(&list, self.corners());
         }
 
         let k = self.scale;
@@ -702,6 +780,83 @@ impl Overlay {
         let r = if st.cfg.bar.edge == Edge::Bottom { rect(r.x, r.y, r.w, self.ctx.h - r.y) } else { rect(r.x, 0.0, r.w, r.bottom()) };
         Some(px(r, self.scale).offset(self.m.x as f32, self.m.y as f32))
     }
+    /// Keep the input surface at its final size. Only the desktop and live pictures
+    /// outlive dismissal, until the selected window has come forward underneath.
+    fn layers(&mut self, st: &State, motion: Motion, active: bool, entering: bool, turning: bool, up: Option<(Rect, f32)>) -> Result<bool> {
+        let landing = self.landing.take();
+        let chosen = if let Some(DesktopLanding::Window(h)) = landing { Some(h) } else { None };
+        let dismiss = landing == Some(DesktopLanding::New) || landing.is_none() && !st.desktops.here();
+        let order = || {
+            let s = self.sheet.as_ref().unwrap();
+            st.switch_windows()
+                .iter()
+                .map(|w| {
+                    let place = s.page.out.thumbs.iter().enumerate().find(|(_, v)| v.0 == w.hwnd);
+                    let (rank, tile) = place.map_or_else(Default::default, |(i, (_, r))| (i, px(r.offset(s.rect.x, s.rect.y), self.scale)));
+                    Source { hwnd: w.hwnd, minimized: w.minimized, tile, rank }
+                })
+                .collect::<Vec<_>>()
+        };
+        if let Some(stack) = &mut self.stack {
+            let result = if active && turning {
+                stack.turn(&mut self.thumbs, order(), up)
+            } else if active {
+                let s = self.sheet.as_ref().unwrap();
+                let place = |(h, r): &(isize, Rect)| (*h, px(r.offset(s.rect.x, s.rect.y), self.scale));
+                let list: Vec<_> = s.page.out.thumbs.iter().map(place).collect();
+                stack.update(&mut self.thumbs, &list, up, motion.pop())
+            } else if motion.reduced || self.sheet.is_some() || self.pop.is_some() || st.switch_mode == SwitchMode::AltTab || dismiss && !stack.returning() {
+                self.end_layers();
+                return Ok(false);
+            } else if stack.returning() {
+                return Ok(true);
+            } else {
+                stack.close(&mut self.thumbs, chosen)
+            };
+            if result.is_err() {
+                self.end_layers();
+                return Ok(false);
+            }
+        } else if entering && self.veil.is_none() {
+            // A filter may already have arrived with the opening key. Even windows
+            // without a matching tile are still part of the initial desktop.
+            let order = order();
+            if order.is_empty() && st.desktops.list.len() <= 1 {
+                return Ok(false);
+            }
+            let screen = Screen { x: self.m.x, y: self.m.y, width: self.m.w, height: self.m.h, scale: self.scale };
+            // Prepare the desktop out of sight. Reveal it only once every sheet
+            // is ready, so failure leaves the ordinary switcher and desktop intact.
+            let all = rect(0., 0., screen.width as f32, screen.height as f32);
+            let Some(veil) = self.prepare_veil(&[], all, 0.0) else { return Ok(false) };
+            let Ok(stack) = Stack::open(&mut self.thumbs, screen, order, up, crate::ui::SHOT * self.scale) else {
+                drop(veil.0);
+                win::destroy(veil.1);
+                let _ = self.thumbs.restore_tree();
+                return Ok(false);
+            };
+            self.present_veil(veil);
+            self.stack = Some(stack);
+        }
+        if self.stack.is_some() {
+            self.pending_thumbs = None;
+        }
+        Ok(self.stack.is_some())
+    }
+
+    fn end_layers(&mut self) {
+        if self.stack.is_some() {
+            self.thumbs.clear();
+            let _ = self.thumbs.restore_tree();
+            self.stack = None;
+            if let Some((v, win)) = self.veil.take() {
+                win::visible(win, false);
+                drop(v);
+                self.spare_veil = Some(win);
+            }
+        }
+    }
+
     /// Live pictures of windows belong to the compositor, not to our glass, so they are placed by hand.
     fn pictures(&mut self, motion: Motion) {
         let list = self.wanted_pictures();
@@ -713,12 +868,17 @@ impl Overlay {
         } else if motion.reduced || !self.thumbs.showing(&[]) {
             // Delay only the first appearance. Old pictures would cover the new hit targets.
             self.pending_thumbs = None;
-            self.thumbs.show(&list, crate::ui::SHOT * self.scale);
+            self.thumbs.show(&list, self.corners());
         } else if self.pending_thumbs.as_ref().is_none_or(|(_, old)| *old != list) {
             // An icon arriving or the selection moving must not postpone the first live picture.
             let delay = if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover() };
             self.pending_thumbs = Some((Instant::now() + delay, list));
         }
+    }
+    /// In the switcher a picture stands on its caption, anywhere else it stands alone.
+    fn corners(&self) -> (f32, f32) {
+        let r = crate::ui::SHOT * self.scale;
+        (r, if self.sheet.as_ref().is_some_and(|s| s.what == What::Switcher) { 0.0 } else { r })
     }
     fn wanted_pictures(&self) -> Vec<(isize, Rect)> {
         let k = self.scale;
@@ -808,6 +968,11 @@ impl Overlay {
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
+        if st.switch_mode == SwitchMode::WinTab {
+            if let Some(f) = self.sheet.as_ref().filter(|f| f.what == What::Switcher) {
+                return Some((Slot::Sheet, f.page.hit(x - f.rect.x, y - f.rect.y)));
+            }
+        }
         let cards = self.cards.iter().map(|c| Slot::Toast(c.0));
         let floating = [Slot::Menu].into_iter().chain(cards).chain([Slot::Sheet, Slot::Pop]).filter_map(|s| Some((s, self.surface(s)?)));
         // An open panel covers its neighbours.
@@ -1019,6 +1184,16 @@ impl Overlay {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
+        if let Some(until) = self.rack.as_ref().and_then(|r| r.closing) {
+            if now >= until {
+                let mut rack = self.rack.take().unwrap();
+                rack.closing = None;
+                let _ = rack.root.Parent().and_then(|p| p.Children()).and_then(|kids| kids.Remove(&rack.root));
+                self.ready = Some(rack);
+            } else {
+                soon(Some(until));
+            }
+        }
         for s in self
             .bar
             .iter_mut()
@@ -1034,22 +1209,42 @@ impl Overlay {
         for (s, _, _) in &mut self.aside {
             soon(s.tick(now));
         }
-        self.leaving.retain_mut(|(s, c)| {
+        let mut i = 0;
+        while i < self.leaving.len() {
+            let s = &mut self.leaving[i].0;
             let t = s.tick(now);
-            soon(t);
             // A surface on its way out lives until its glass is hidden.
-            let keep = s.glass.leaving();
-            if !keep {
-                let _ = match c {
-                    Some(c) => self.bars.Children().and_then(|k| k.Remove(&c.visual)),
-                    None => self.panels.Children().and_then(|k| k.Remove(&s.glass.root)),
-                };
+            if s.glass.leaving() {
+                soon(t);
+                i += 1;
+                continue;
             }
-            keep
-        });
+            let (s, c) = self.leaving.remove(i);
+            let _ = match c {
+                Some(c) => self.bars.Children().and_then(|k| k.Remove(&c.visual)),
+                None => self.panels.Children().and_then(|k| k.Remove(&s.glass.root)),
+            };
+            if s.what == What::Switcher && s.page.out.spots.iter().any(|p| matches!(p.act, Act::NewDesktop)) {
+                if let Some(rack) = self.rack.as_mut().or(self.ready.as_mut()) {
+                    rack.controls = Some(Box::new(s));
+                }
+            }
+        }
+        if let Some(stack) = &mut self.stack {
+            match stack.tick(&mut self.thumbs, now) {
+                Ok(Some(t)) => soon(Some(t)),
+                Ok(None) if !stack.returning() => {}
+                _ => {
+                    self.end_layers();
+                    let list = self.wanted_pictures();
+                    self.thumbs.show(&list, self.corners());
+                }
+            }
+        }
+        let corners = self.corners();
         if let Some((t, list)) = &self.pending_thumbs {
             if now >= *t {
-                self.thumbs.show(list, crate::ui::SHOT * self.scale);
+                self.thumbs.show(list, corners);
                 self.pending_thumbs = None;
             } else {
                 soon(Some(*t));
@@ -1063,30 +1258,36 @@ impl Overlay {
             now < *t
         });
         soon(self.fading_drags.iter().map(|f| f.1).min());
-        if self.hide_at.is_some_and(|t| now >= t) {
+        if self.stack.is_none() && self.hide_at.is_some_and(|t| now >= t) {
             self.hide_at = None;
             win::visible(self.show, false);
         }
-        soon(self.hide_at);
+        if self.stack.is_none() {
+            soon(self.hide_at);
+        }
         next
     }
     /// Where the desktop comes out of, in pixels: the slit, or the middle of the edge without one.
     fn slit(&self) -> Rect {
         px(self.island(Island::Desktop).unwrap_or_else(|| rect(self.ctx.w / 2.0, self.ctx.h - views::bar::H, 0.0, views::bar::H)), self.scale)
     }
-    fn hang(&mut self, over: &[isize], open: Rect, radius: f32) {
-        self.uncover();
-        let Ok(win) = win::veil(self.m.x, self.m.y, self.m.w, self.m.h) else { return };
+    fn prepare_veil(&mut self, over: &[isize], open: Rect, radius: f32) -> Option<(Veil, isize)> {
+        let win = self.spare_veil.take().or_else(|| win::veil(self.m.x, self.m.y, self.m.w, self.m.h).ok())?;
         let shows: Vec<isize> = std::iter::once(smooth_platform::wins::desktop()).chain(over.iter().copied()).collect();
-        match Veil::new(win, &shows, (self.m.x, self.m.y), open, radius) {
-            Ok(v) => {
-                self.veil = Some((v, win));
-                win::visible(win, true);
-                win::raise(win);
-                self.raise();
-            }
-            // Then the windows go and come without it.
-            Err(_) => win::destroy(win),
+        let v = Veil::new(win, &shows, (self.m.x, self.m.y), open, radius).inspect_err(|_| win::destroy(win)).ok()?;
+        Some((v, win))
+    }
+    fn present_veil(&mut self, (v, win): (Veil, isize)) {
+        self.veil = Some((v, win));
+        win::visible(win, true);
+        win::raise(win);
+        self.raise();
+    }
+    fn hang(&mut self, over: &[isize], open: Rect, radius: f32) {
+        self.end_layers();
+        self.uncover();
+        if let Some(veil) = self.prepare_veil(over, open, radius) {
+            self.present_veil(veil);
         }
     }
     /// The desktop opens out of the slit, or closes into it.
@@ -1111,6 +1312,16 @@ impl Overlay {
             win::destroy(win);
         }
     }
+    pub fn trim(&mut self) {
+        // Discard the last titles and tile surfaces. Keep the reduced wallpaper
+        // surfaces ready so the next opening after an idle minute is just as fast.
+        if let Some(r) = &mut self.ready {
+            r.controls = None;
+        }
+        if let Some(win) = self.spare_veil.take() {
+            win::destroy(win);
+        }
+    }
     pub fn raise(&self) {
         if self.side != Side::Gone || self.button.is_some_and(|b| b != Button::Away) {
             win::raise(self.show);
@@ -1123,8 +1334,10 @@ impl Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        self.end_layers();
         self.thumbs.clear();
         self.uncover();
+        self.trim();
         self.strip = None;
         crate::uia::forget(self.input);
         crate::drop::refuse(self.input);

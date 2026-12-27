@@ -85,8 +85,9 @@ impl App {
             // Letting go ourselves also reports this, perhaps after the next press.
             Ev::Lost if !win::captured() => self.let_go(),
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
-            Ev::Key(k) => self.key_down(k),
+            Ev::Key(k, held) => self.key_down(k, held),
             Ev::Char(c) => self.typed(c),
+            Ev::Word(s, done) => self.write(|t| if done { t.commit(&s) } else { t.compose(&s) }),
             _ => {}
         }
     }
@@ -253,6 +254,12 @@ impl App {
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
+        if self.panel() == Some(&What::Switcher) {
+            let _ = self.screens[n].with(&self.st, self.motion, Slot::Sheet, |cx, s| {
+                let local = at.and_then(|(x, y)| s.local(x, y));
+                s.page.glint(cx, local)
+            });
+        }
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
         if hit == self.hover {
             if let (true, Some((x, _))) = (over_apps, at) {
@@ -298,8 +305,18 @@ impl App {
         let spot = hit.and_then(|(_, s, p)| self.screens[n].surface(s)?.page.spot(p?));
         win::text_cursor(spot.is_some_and(|s| s.role == Role::Field));
         let act = spot.map(|s| &s.act);
+        if self.st.switch_mode == SwitchMode::WinTab {
+            let hover = match act {
+                Some(Act::Browse(i)) => Some(*i),
+                _ => None,
+            };
+            if self.st.desktops.hover != hover {
+                self.st.desktops.hover = hover;
+                self.dirty |= topic::VIEW;
+            }
+        }
         // Pointing chooses in the switcher only after the cursor has moved.
-        if let (Some(What::Switcher), Some(Act::Window(w))) = (self.panel(), act) {
+        if let (Some(What::Switcher), Some(Act::Window(w) | Act::CloseWindow(w))) = (self.panel(), act) {
             if self.switch_cursor.is_none() {
                 if let Some(i) = self.st.switch.iter().position(|x| x == w).filter(|i| *i != self.st.selected) {
                     self.st.selected = i;
@@ -386,6 +403,9 @@ impl App {
         self.show_focus(None);
         let hit = self.screens[n].hit(&self.st, x, y);
         if self.st.switch_mode == SwitchMode::WinTab && !matches!(hit, Some((Slot::Sheet, Some(_)))) {
+            if self.screens[n].surface(Slot::Sheet).is_some_and(|s| s.rect.contains(x, y)) {
+                return;
+            }
             return self.close(true);
         }
         if self.shown.menu.is_some() && !matches!(hit, Some((Slot::Menu, _))) {
@@ -520,6 +540,7 @@ impl App {
                         Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.act(Act::CloseApp(id), at),
                         Act::App(id) => self.act(Act::NewWindow(id), at),
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
+                        Act::CloseWindow(w) if self.panel() == Some(&What::Switcher) => self.act(Act::CloseWindow(w), at),
                         _ => {}
                     },
                 }
@@ -727,6 +748,7 @@ impl App {
     /// The field that has the caret when nothing else does.
     fn home_field(&self) -> Option<Field> {
         match self.panel()? {
+            What::Switcher if self.st.switch_mode == SwitchMode::WinTab => Some(Field::Filter),
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
             _ => None,
@@ -737,11 +759,21 @@ impl App {
             return;
         }
         self.commit_field();
+        self.end_word();
         self.st.field = f;
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
         }
         self.dirty |= topic::EDIT;
+    }
+    /// What an input method was working on stays where it is, and must not come back in another field.
+    fn end_word(&mut self) {
+        if let Some(t) = self.st.field.and_then(|f| self.st.drafts.get_mut(&f)).filter(|t| t.loose.is_some()) {
+            t.loose = None;
+            if let Some(s) = self.screen(self.st.monitor) {
+                win::end_word(s.input, false);
+            }
+        }
     }
     fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, select: bool) {
         let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
@@ -764,7 +796,7 @@ impl App {
             VK_BACK => t.delete(if ctrl { Move::WordLeft } else { Move::Left }),
             VK_DELETE => t.delete(if ctrl { Move::WordRight } else { Move::Right }),
             VK_A if ctrl => t.select_all(),
-            VK_C | VK_X | VK_INSERT if ctrl => {
+            VK_C | VK_X | VK_INSERT if ctrl && !(k == VK_INSERT && shift) => {
                 let s = t.selected();
                 // A password is never copied out.
                 if !s.is_empty() && f != Field::WifiPassword {
@@ -774,7 +806,8 @@ impl App {
                     }
                 }
             }
-            VK_V if ctrl => {
+            // Shift+Insert is how some input methods hand over a word.
+            _ if (k == VK_V && ctrl) || (k == VK_INSERT && shift) => {
                 if let Some(clipboard::Clip::Text(s)) = clipboard::read(host) {
                     t.insert(&s);
                 }
@@ -785,9 +818,11 @@ impl App {
         self.st.drafts[&f].text != before
     }
     pub fn typed(&mut self, c: char) {
-        if c.is_control() || win::held(VK_CONTROL) && !win::held(VK_MENU) {
-            return;
+        if !c.is_control() {
+            self.write(|t| t.insert(c.encode_utf8(&mut [0; 4])));
         }
+    }
+    fn write(&mut self, how: impl FnOnce(&mut TextBox)) {
         if self.shown.menu.is_some() {
             return;
         }
@@ -795,8 +830,13 @@ impl App {
             self.set_field(self.home_field());
         }
         let Some(f) = self.st.field else { return };
+        let t = self.st.drafts.entry(f).or_default();
+        let before = t.text.clone();
+        how(t);
+        if t.text == before {
+            return;
+        }
         self.show_focus(None);
-        self.st.drafts.entry(f).or_default().insert(c.encode_utf8(&mut [0; 4]));
         self.dirty |= topic::EDIT;
         self.edited(f);
     }
@@ -817,12 +857,29 @@ impl App {
 
     // The keyboard.
 
-    fn key_down(&mut self, k: u16) {
+    fn key_down(&mut self, k: u16, held: win::Held) {
         let k = VIRTUAL_KEY(k);
         if self.st.switch_mode == SwitchMode::WinTab {
-            return self.switch_key(k);
+            if self.st.desktops.pending.is_some() && k != VK_ESCAPE {
+                return;
+            }
+            let i = self.st.desktops.shown;
+            return match k {
+                VK_RETURN if held.ctrl => self.go_desktop(None, false),
+                VK_LEFT if held.ctrl => self.browse(i.saturating_sub(1)),
+                VK_RIGHT if held.ctrl => self.browse(i + 1),
+                VK_PRIOR => self.browse(i.saturating_sub(1)),
+                VK_NEXT => self.browse(i + 1),
+                VK_ESCAPE | VK_TAB | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_RETURN | VK_DELETE => self.switch_key(k, held.shift),
+                VIRTUAL_KEY(0x31..=0x39) if self.st.draft(Field::Filter).is_empty() => self.switch_key(k, held.shift),
+                _ => {
+                    if self.edit_key(Field::Filter, k, held.ctrl, held.shift) {
+                        self.filter_switcher()
+                    }
+                }
+            };
         }
-        let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
+        let win::Held { ctrl, shift, .. } = held;
         if self.shown.panel.is_none() && self.shown.menu.is_none() {
             return;
         }
@@ -833,6 +890,7 @@ impl App {
             VK_ESCAPE => {
                 match self.st.field {
                     Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips) => {
+                        self.end_word();
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
                         self.edited(f);
@@ -1040,7 +1098,12 @@ impl App {
                 let hit = self.screens[n].hit(&self.st, x, y).map(|(s, p)| (w, s, p));
                 if hit == over {
                     if let Some((_, slot, place)) = over {
-                        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
+                        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
+                            if s.what == What::Switcher {
+                                s.page.glint(cx, s.local(x, y))?;
+                            }
+                            s.page.hover(cx, place)
+                        });
                     }
                 } else {
                     self.point(n, Some((x, y)));
@@ -1116,10 +1179,11 @@ impl App {
             }
             Key::WinTab => {
                 if self.st.switch_mode == SwitchMode::WinTab {
-                    return self.close(true);
+                    self.close(true);
+                    return self.catch_up();
                 }
                 if self.game || self.run.trial || !self.st.cfg.general.win_tab {
-                    return;
+                    return self.catch_up();
                 }
                 if self.st.switch_mode == SwitchMode::AltTab {
                     self.reset_switch();
@@ -1127,6 +1191,8 @@ impl App {
                 self.begin_switch(SwitchMode::WinTab);
                 self.choose(1);
                 self.open(What::Switcher, Some(self.here()), None);
+                self.set_field(Some(Field::Filter));
+                self.refresh_desktops();
             }
             Key::Switch(back) => {
                 // A previous SwitchDone can have been queued ahead of this press.
@@ -1138,28 +1204,71 @@ impl App {
                 }
                 self.choose(if back { -1 } else { 1 });
             }
-            Key::SwitchKey(k) if self.st.switch_mode == SwitchMode::AltTab => self.switch_key(VIRTUAL_KEY(k)),
+            Key::SwitchKey(k) if self.st.switch_mode == SwitchMode::AltTab => self.switch_key(VIRTUAL_KEY(k), win::held(VK_SHIFT)),
             Key::SwitchDone if self.st.switch_mode == SwitchMode::AltTab => self.accept_switch(),
             Key::SwitchKey(_) | Key::SwitchDone => {}
+        }
+        if matches!(k, Key::Win | Key::Search | Key::Clips | Key::WinTab) {
+            self.catch_up();
+        }
+    }
+    /// Give the panel what was typed while it was on its way. If Windows has not handed over the keyboard yet, ask again:
+    /// a menu that is open somewhere else can hold it for a moment.
+    pub fn catch_up(&mut self) {
+        let front = wins::foreground();
+        let ours = self.screen(self.st.monitor).map(|s| s.input).filter(|_| self.shown.panel.is_some() && !self.soft);
+        if let Some(h) = ours.filter(|h| *h != front && keys::catching() && !self.run.hands_off) {
+            win::focus(h);
+            if wins::foreground() != h {
+                return self.after(Tick::Early, 15);
+            }
+        }
+        let early = keys::caught_up();
+        if ours.is_none_or(|h| wins::foreground() != h) {
+            return keys::pass_on(&early);
+        }
+        for k in early {
+            self.key_down(k.vk, win::Held { ctrl: k.ctrl, shift: k.shift, alt: false });
+            if let Some(c) = win::letter(&k) {
+                self.typed(c);
+            }
         }
     }
     fn begin_switch(&mut self, mode: SwitchMode) {
         self.windows();
+        self.st.desktops.shown = self.st.desktops.at;
+        self.st.desktops.hover = None;
         self.st.switch_mode = mode;
-        self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
-        if mode == SwitchMode::WinTab {
-            // An always-on-top window can precede the active one in Z order.
-            if let Some(i) = self.switch_all.iter().position(|h| *h == self.st.active) {
-                self.switch_all[..=i].rotate_right(1);
-            }
-        }
+        // The compositor still needs the original Z order, including always-on-top windows.
+        self.switch_all.clone_from(&self.recent);
+        self.switch_all.extend(self.st.wins.iter().map(|w| w.hwnd).filter(|h| !self.recent.contains(h)));
         self.st.switch.clone_from(&self.switch_all);
         self.st.selected = 0;
         self.st.drafts.remove(&Field::Filter);
         self.dirty |= topic::VIEW;
     }
     fn accept_switch(&mut self) {
+        if self.st.switch_mode == SwitchMode::WinTab && self.st.switch.is_empty() {
+            if self.st.draft(Field::Filter).is_empty() {
+                return self.go_desktop(None, false);
+            }
+            if let Some(i) = self.st.next_hit() {
+                self.browse(i);
+            }
+            return;
+        }
         let Some(h) = self.st.switch.get(self.st.selected).copied() else { return self.cancel_switch() };
+        self.pick_window(h);
+    }
+    pub fn pick_window(&mut self, h: isize) {
+        if self.st.switch_mode == SwitchMode::WinTab {
+            if !self.st.desktops.here() {
+                return self.go_desktop(Some(h), false);
+            }
+            if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == self.st.monitor) {
+                s.landing = Some(crate::desktops::Landing::Window(h));
+            }
+        }
         self.end_switch();
         wins::activate(h);
     }
@@ -1178,9 +1287,14 @@ impl App {
     fn choose(&mut self, by: isize) {
         let n = self.st.switch.len();
         if n > 0 {
-            self.st.selected = (self.st.selected as isize + by).rem_euclid(n as isize) as usize;
-            self.dirty |= topic::VIEW;
+            self.choose_window((self.st.selected as isize + by).rem_euclid(n as isize) as usize);
         }
+    }
+    fn choose_window(&mut self, i: usize) {
+        // Losing the close button under a still pointer must not undo the key.
+        self.switch_cursor.get_or_insert(self.last);
+        self.st.selected = i;
+        self.dirty |= topic::VIEW;
     }
     pub fn open_switcher(&mut self) {
         if self.st.switch_mode != SwitchMode::AltTab || !keys::SWITCHING.load(Relaxed) || self.board.is_some() {
@@ -1203,6 +1317,9 @@ impl App {
         }
     }
     pub fn reset_switch(&mut self) {
+        if let Some(ticket) = self.st.desktops.pending.take() {
+            ticket.store(true, Relaxed);
+        }
         self.cancel(Tick::Switcher);
         self.cancel(Tick::Board);
         self.board = None;
@@ -1213,21 +1330,18 @@ impl App {
         self.st.switch.clear();
         self.switch_all.clear();
     }
-    fn switch_key(&mut self, k: VIRTUAL_KEY) {
+    fn switch_key(&mut self, k: VIRTUAL_KEY, shift: bool) {
         let filter = !self.st.draft(Field::Filter).is_empty();
         match k {
             VK_ESCAPE => return self.cancel_switch(),
-            VK_TAB => return self.choose(if win::held(VK_SHIFT) { -1 } else { 1 }),
-            VK_LEFT => return self.choose(-1),
-            VK_RIGHT => return self.choose(1),
-            VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),
+            VK_TAB => return self.choose(if shift { -1 } else { 1 }),
+            VK_LEFT => return self.go_switcher(-1, 0),
+            VK_RIGHT => return self.go_switcher(1, 0),
+            VK_UP => return self.go_switcher(0, -1),
+            VK_DOWN => return self.go_switcher(0, 1),
             VK_DELETE => {
                 if let Some(h) = self.st.switch.get(self.st.selected).copied() {
-                    wins::close(h);
-                    self.st.switch.retain(|x| *x != h);
-                    self.switch_all.retain(|x| *x != h);
-                    self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-                    self.dirty |= topic::VIEW;
+                    self.close_switch_window(h);
                 }
                 return;
             }
@@ -1249,23 +1363,37 @@ impl App {
         }
         self.filter_switcher();
     }
-    /// One row up or down.
-    fn go_switcher(&mut self, dy: f32) {
-        let Some((n, slot)) = self.front() else { return };
-        let Some(s) = self.screens[n].surface(slot) else { return };
-        let tiles: Vec<Rect> = s.page.out.spots.iter().map(|s| s.r).collect();
-        if let Some(i) = smooth_core::tiles::beside(&tiles, self.st.selected, dy < 0.0) {
-            self.st.selected = i;
-            self.dirty |= topic::VIEW;
+    pub fn close_switch_window(&mut self, h: isize) {
+        wins::close(h);
+        if self.st.switch_mode == SwitchMode::WinTab && !self.st.desktops.here() {
+            self.st.desktops.list[self.st.desktops.shown].windows.retain(|w| w.hwnd != h);
+        }
+        self.st.switch.retain(|x| *x != h);
+        self.switch_all.retain(|x| *x != h);
+        self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
+        self.dirty |= topic::VIEW;
+    }
+    fn go_switcher(&mut self, dx: i32, dy: i32) {
+        let Some(screen) = self.screen(self.st.monitor) else { return };
+        // Several keys can be waiting before the very first paint, or after a filter change.
+        let tiles = match screen.surface(Slot::Sheet).filter(|s| s.what == What::Switcher && self.dirty & (topic::EDIT | topic::VIEW | topic::APPS) == 0) {
+            Some(s) => switch_tiles(s.page.out.spots.iter().map(|s| (s.r, &s.act))),
+            None => crate::views::switcher::grid(&self.st, screen.ctx).tiles,
+        };
+        if let Some(i) = smooth_core::tiles::arrow(&tiles, self.st.selected, dx, dy) {
+            self.choose_window(i);
         }
     }
-    fn filter_switcher(&mut self) {
+    pub fn filter_switcher(&mut self) {
         let q = self.st.draft(Field::Filter).trim().to_string();
+        let score = smooth_core::search::scorer(&q);
         let st = &self.st;
         let fits = |h: &isize| {
-            let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) else { return false };
-            let app = st.owner.get(h).map(|o| st.app_name(o)).unwrap_or_default();
-            q.is_empty() || smooth_core::search::score(&q, &app).max(smooth_core::search::score(&q, &w.title)).is_some()
+            let Some(w) = st.switch_windows().iter().find(|w| w.hwnd == *h) else { return false };
+            if st.switch_mode == SwitchMode::WinTab {
+                return smooth_core::fold::matches(&q, &w.title);
+            }
+            q.is_empty() || score(&w.title).is_some() || st.owner.get(h).is_some_and(|o| score(&st.app_name(o)).is_some())
         };
         let v: Vec<isize> = self.switch_all.iter().filter(|h| fits(h)).copied().collect();
         self.st.switch = v;
@@ -1356,6 +1484,11 @@ fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<P
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
 
+fn switch_tiles<'a>(spots: impl Iterator<Item = (Rect, &'a Act)>) -> Vec<Rect> {
+    // The chosen tile grows, but its centre stays in the row.
+    spots.filter(|s| matches!(s.1, Act::Window(_))).map(|s| s.0.center(0.0, 0.0)).collect()
+}
+
 fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
     match *origin {
         Some(start) if (at.0 - start.0).abs().max((at.1 - start.1).abs()) <= 4 => false,
@@ -1387,6 +1520,21 @@ mod tests {
         assert_eq!(first_tray(controls.into_iter()), None);
         let icons = [(Place::Chrome(1), &Act::Tray(3)), (Place::Chrome(2), &Act::Tray(6))];
         assert_eq!(first_tray(controls.into_iter().chain(icons)), Some(Place::Chrome(1)));
+    }
+
+    #[test]
+    fn switcher_arrows_skip_the_close_button_and_stay_in_column() {
+        let tile = rect(0.0, 0.0, 200.0, 100.0);
+        let spots = [
+            (tile.center(212.0, 106.0), &Act::Window(1)),
+            (tile.offset(206.0, 0.0), &Act::Window(2)),
+            (tile.offset(0.0, 106.0), &Act::Window(3)),
+            (rect(175.0, 2.0, 22.0, 22.0), &Act::CloseWindow(1)),
+        ];
+        let tiles = switch_tiles(spots.into_iter());
+        assert_eq!(tiles.len(), 3);
+        assert_eq!(smooth_core::tiles::beside(&tiles, 0, false), Some(2));
+        assert_eq!(smooth_core::tiles::beside(&tiles, 2, true), Some(0));
     }
 
     #[test]

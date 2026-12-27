@@ -52,10 +52,10 @@ impl Veil {
                 };
                 let (mut v, mut id) = (std::ptr::null_mut(), 0isize);
                 make(win, source, 2, &p, veil.dev.as_raw(), &mut v, &mut id).ok()?;
+                veil.ids.push(id);
                 if v.is_null() {
                     return Err(E_POINTER.into());
                 }
-                veil.ids.push(id);
                 let picture: IDCompositionVisual2 = IUnknown::from_raw(v).cast()?;
                 picture.SetTransform2(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: (at.left - corner.0) as f32, M32: (at.top - corner.1) as f32 })?;
                 // Without another to go by, `false` puts it above those that are there.

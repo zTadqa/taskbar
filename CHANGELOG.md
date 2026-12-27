@@ -3,6 +3,32 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.8.0
+
+- Win+Tab draws your desktop back and unfolds the others beside it. Click a fold or press Ctrl+Left or Ctrl+Right to look around. Type to find windows on any desktop.
+- Enter opens a window. Ctrl+Enter goes to the desktop you are looking at. The plus button creates a desktop. Press Esc or Win+Tab to go back, even while the windows are moving.
+- Alt+Tab puts the two windows you used last side by side, with smaller windows below. The pictures stay in place as you move the choice.
+- Both switchers put the name and icon at the bottom of each picture. The thin edge takes its colour from the app and lights up under the pointer.
+
+- The Vietnamese keyboards of Windows, Telex and number keys, now type straight into the search of Start and every other field. The word used
+  to stand in a white box, and nothing was found until it was finished.
+- UniKey no longer goes on with a word begun in another app. "a" there, then the Windows key and "settings" gave "áettings".
+- An app is found even if the input method turned its name into something else: "ửod" finds Word and "ễcl" finds Excel. Names with
+  Vietnamese letters are found without them.
+- Letters typed right after the Windows key are no longer lost, however quickly they come.
+- Input methods that select a letter to replace it, or paste with Shift+Insert, work as well.
+- Click the × or middle-click a window in Alt+Tab or Win+Tab to close it and keep the switcher open.
+- The slit shows the new picture when the wallpaper changes, and so does everything else that takes its colours from it.
+- When an app opens or closes, its icon no longer sticks out past the end of the row, behind the slit.
+- Start finds the settings of Windows by what you call them, in English or Vietnamese: "resolution", "refresh rate", "dark mode", "độ phân giải".
+  The older tools, such as Device Manager, are there too.
+- A notification appears once, from Smooth. Windows keeps its own banner to itself, and gets it back when Smooth ends. You can switch this
+  off in Settings → Notifications. The very first notification of a newly installed app may still appear twice.
+- Alt+Tab and Win+Tab keep clear of the bar, however many windows there are.
+- Minimised windows show their last picture in Alt+Tab and Win+Tab instead of a logo.
+- Pictures in the switcher fill their tile down to the caption, without gaps at the lower corners.
+- Win+Tab keeps its movement even when one window has no picture, and the keys come back sooner after Windows has taken them.
+
 ## 0.7.4
 
 - An app called back from the slit no longer flashes black: it is painted out of sight, and then what was there closes into the slit.

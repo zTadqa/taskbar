@@ -64,12 +64,12 @@ fn class(h: HWND) -> String {
     let n = unsafe { GetClassNameW(h, &mut b) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
-fn cloaked(h: HWND) -> bool {
+fn cloak(h: HWND) -> u32 {
     let mut v = 0u32;
     unsafe {
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut _ as _, 4);
     }
-    v != 0
+    v
 }
 pub fn title(h: isize) -> String {
     let mut b = [0u16; 512];
@@ -87,7 +87,7 @@ fn overlay_style(ex: WINDOW_EX_STYLE) -> bool {
 }
 
 /// Would the taskbar show it?
-fn on_taskbar(h: HWND) -> bool {
+fn on_taskbar(h: HWND, remote: bool) -> bool {
     unsafe {
         if !IsWindowVisible(h).as_bool() {
             return false;
@@ -101,10 +101,15 @@ fn on_taskbar(h: HWND) -> bool {
             return false;
         }
         // Apps may ask the taskbar to leave a window out.
-        if !GetPropW(h, w!("ITaskList_Deleted")).is_invalid() || cloaked(h) {
+        if !GetPropW(h, w!("ITaskList_Deleted")).is_invalid() || cloak(h) != if remote { DWM_CLOAKED_SHELL } else { 0 } {
             return false;
         }
-        !matches!(class(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+        match class(h).as_str() {
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => false,
+            // The inside of a store app. On another desktop it is cloaked by the shell just like its frame, which stands for both.
+            "Windows.UI.Core.CoreWindow" => !remote,
+            _ => true,
+        }
     }
 }
 
@@ -163,6 +168,10 @@ fn seen(h: HWND, minimized: bool, monitor: HMONITOR) -> (i32, i32) {
 impl Lister {
     /// Front to back.
     pub fn list(&self) -> Vec<Win> {
+        self.enumerate(false)
+    }
+
+    pub(crate) fn enumerate(&self, remote: bool) -> Vec<Win> {
         unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
             unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
             true.into()
@@ -174,7 +183,7 @@ impl Lister {
         let mut owners = self.owners.borrow_mut();
         let out: Vec<Win> = all
             .into_iter()
-            .filter(|h| on_taskbar(*h))
+            .filter(|h| on_taskbar(*h, remote))
             .filter_map(|h| {
                 let t = title(id(h));
                 if t.is_empty() {
@@ -462,7 +471,7 @@ pub fn fullscreen(h: isize) -> Option<isize> {
 pub fn coverage(h: isize) -> Option<Cover> {
     unsafe {
         let w = hwnd(h);
-        if h == 0 || !IsWindowVisible(w).as_bool() || cloaked(w) {
+        if h == 0 || !IsWindowVisible(w).as_bool() || cloak(w) != 0 {
             return None;
         }
         let pid = pid(w);

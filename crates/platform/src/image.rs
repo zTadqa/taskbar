@@ -116,6 +116,11 @@ fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<
 }
 /// Decode a picture file, scaled down so that its longer side is at most `max` (0: as it is).
 pub fn load(path: &str, max: u32) -> Result<Pixels> {
+    file(path, false)?(max)
+}
+
+/// For several reductions keep one decoded frame, in its original pixel format.
+pub(crate) fn file(path: &str, reuse: bool) -> Result<impl Fn(u32) -> Result<Pixels>> {
     unsafe {
         let f = wic()?;
         let d = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
@@ -130,7 +135,13 @@ pub fn load(path: &str, max: u32) -> Result<Pixels> {
             }
         }
         let (_, fr) = best.ok_or(Error::from(E_FAIL))?;
-        copy_out(&f, &fr.cast()?, max)
+        let mut src: IWICBitmapSource = fr.cast()?;
+        if reuse {
+            if let Ok(bitmap) = f.CreateBitmapFromSource(&src, WICBitmapCacheOnLoad) {
+                src = bitmap.cast()?;
+            }
+        }
+        Ok(move |max| copy_out(&f, &src, max))
     }
 }
 pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {

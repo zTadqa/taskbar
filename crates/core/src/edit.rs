@@ -6,6 +6,8 @@ pub struct TextBox {
     pub caret: usize,
     /// The other end of the selection.
     pub anchor: usize,
+    /// From where to where the text still belongs to an input method, which may change it.
+    pub loose: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,7 +23,7 @@ pub enum Move {
 impl TextBox {
     pub fn new(text: &str) -> Self {
         let n = text.chars().count();
-        Self { text: text.into(), caret: n, anchor: n }
+        Self { text: text.into(), caret: n, anchor: n, loose: None }
     }
     pub fn len(&self) -> usize {
         self.text.chars().count()
@@ -48,6 +50,23 @@ impl TextBox {
         self.text = self.before(a) + with + &tail;
         self.caret = a + with.chars().count();
         self.anchor = self.caret;
+        self.loose = None;
+    }
+    /// What an input method makes of the keys so far. It takes the place of what it said before.
+    pub fn compose(&mut self, s: &str) {
+        if let Some((a, b)) = self.loose.take() {
+            self.replace(a, b.min(self.len()), "");
+        } else if s.is_empty() {
+            return;
+        }
+        let (a, _) = self.selection();
+        self.insert(s);
+        self.loose = (self.caret > a).then_some((a, self.caret));
+    }
+    /// The input method is done with the word.
+    pub fn commit(&mut self, s: &str) {
+        self.compose(s);
+        self.loose = None;
     }
     pub fn insert(&mut self, s: &str) {
         // One line only: pasted line breaks become spaces.
@@ -132,6 +151,28 @@ mod tests {
         t.go(Move::Start, false);
         t.delete(Move::Right);
         assert_eq!((t.text.as_str(), t.caret), ("ół", 0));
+    }
+    #[test]
+    fn an_input_method_changes_its_word_until_it_is_done() {
+        let mut t = TextBox::new("mở x");
+        t.go(Move::Left, true);
+        for s in ["d", "di", "dí", "díc"] {
+            t.compose(s);
+        }
+        assert_eq!((t.text.as_str(), t.caret, t.selected().as_str()), ("mở díc", 6, ""));
+        t.compose("dí");
+        t.commit("dis");
+        assert_eq!((t.text.as_str(), t.loose), ("mở dis", None));
+        // The end of a word that is already over, with something chosen since.
+        t.select_all();
+        t.compose("");
+        assert_eq!(t.text, "mở dis");
+        // The next word goes after it, and one that is given up leaves nothing.
+        t.go(Move::End, false);
+        t.compose("co");
+        t.compose("");
+        t.insert("!");
+        assert_eq!((t.text.as_str(), t.loose), ("mở dis!", None));
     }
     #[test]
     fn selections() {

@@ -92,6 +92,7 @@ all_apps = true
 [alerts]
 do_not_disturb = false
 place = "corner"
+only_ours = true
 codes = false
 seconds = 4
 agents = "off"

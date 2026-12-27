@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
+mod desktops;
 
 /// How far a list is scrolled in the picture.
 static SCROLL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -46,6 +47,15 @@ pub fn run(args: &[String]) -> Result<()> {
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
         let name = args.first().map_or("bar", |s| s.as_str());
+        if let Some(count) = match name {
+            "wintab-1" => Some(1),
+            "wintab-2" => Some(2),
+            "wintab-4" | "wintab" => Some(4),
+            _ => None,
+        } {
+            let out = args.get(1).map_or("out.png", String::as_str);
+            return os::image::save_png(std::path::Path::new(out), &desktops::render(&gfx, &mut st, count, scale)?);
+        }
         if name == "icons" {
             let out = args.get(1).map_or("out.png", String::as_str);
             return os::image::save_png(std::path::Path::new(out), &icons(&gfx, scale)?);
@@ -582,12 +592,16 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
         if let Some(r) = out.caret {
             p.fill(r, 0.8, st.pal.accent);
         }
-        for (_, r) in &out.thumbs {
+        for (i, (_, r)) in out.thumbs.iter().enumerate() {
             // The picture of the chosen window grows with its tile.
             let k = out.chosen.map(|c| c.0).filter(|c| c.contains(r.cx(), r.cy()));
             let r = &k.map_or(*r, |c| rect(c.cx() + (r.x - c.cx()) * growth(c), c.cy() + (r.y - c.cy()) * growth(c), r.w * growth(c), r.h * growth(c)));
             let a = if out.chosen.is_some() && k.is_none() { smooth_compose::thumbs::DIM } else { 1.0 };
-            p.fill_gradient(*r, crate::ui::SHOT * k.map_or(1.0, growth), &[(0.0, rgb(0x2b3350).alpha(a)), (1.0, rgb(0x10131f).alpha(a))], false);
+            if st.switch_mode == SwitchMode::WinTab {
+                desktops::picture(p, *r, i, a);
+            } else {
+                p.fill_gradient(*r, crate::ui::SHOT * k.map_or(1.0, growth), &[(0.0, rgb(0x2b3350).alpha(a)), (1.0, rgb(0x10131f).alpha(a))], false);
+            }
         }
         if let Some((r, h)) = out.body {
             p.clip(r.inset(-8.0, if h > r.h { 0.0 } else { -8.0 }));
@@ -919,4 +933,172 @@ fn icons(gfx: &Gfx, scale: f32) -> Result<Pixels> {
         }
     })?;
     Ok(Pixels { w, h, bgra })
+}
+
+#[test]
+fn folding_sheets_keep_only_the_shown_windows_and_reverse_without_a_window() -> Result<()> {
+    use crate::{
+        rack::Rack,
+        surface::{Cx, Surface},
+    };
+    use smooth_compose::{parts::Lens, Backdrop, GlassStyle};
+    let _queue = unsafe {
+        RoInitialize(RO_INIT_SINGLETHREADED)?;
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    };
+    let gfx = Gfx::new()?;
+    let ctx = Ctx { w: 1536., h: 960., monitor: 1, apps: 0 };
+    let scale = 1.25;
+    let lens = Lens::new(&gfx)?;
+    let style = GlassStyle::new(&gfx, Backdrop::Solid, scale, 0.)?;
+    let mut st = demo(true, None, None);
+    desktops::sample(&gfx, &mut st, 4)?;
+    let local = st.wins.clone();
+    for reduced in [false, true] {
+        let mut rack = None::<Rack>;
+        let mut surface = None::<Surface>;
+        for (i, hover) in [(1, None), (1, Some(2)), (2, None), (3, None), (1, None)] {
+            st.desktops.shown = i;
+            st.desktops.hover = hover;
+            st.switch = st.switch_windows().iter().map(|w| w.hwnd).collect();
+            st.selected = usize::from(st.desktops.here());
+            let cx = Cx { gfx: &gfx, st: &st, motion: smooth_motion::Motion { reduced, ..Default::default() }, ctx, scale, lens: &lens };
+            let start = rack.is_none();
+            if start {
+                rack = Some(Rack::prepare(&cx)?);
+            }
+            let rack = rack.as_mut().unwrap();
+            rack.place(&cx, views::topic::EDIT, start, false)?;
+            let r = rack.layout.sheet;
+            if start && !reduced {
+                surface = Some(Surface::blank(&cx, &style, (1920., 1200.), &What::Switcher, r, (0.5, 0.5))?);
+            }
+            if let Some(s) = &mut surface {
+                s.update(&cx, &What::Switcher, r, views::topic::EDIT, None)?;
+            } else {
+                surface = Some(Surface::new(&cx, &style, (1920., 1200.), &What::Switcher, r, (0.5, 0.5))?);
+            }
+            let page = &surface.as_ref().unwrap().page;
+            if !reduced {
+                page.land(&st, scale, !start)?;
+            }
+            assert_eq!(page.out.thumbs.iter().map(|p| p.0).collect::<Vec<_>>(), st.switch);
+            assert_eq!(page.out.spots.iter().filter(|s| matches!(s.act, Act::Browse(_))).count(), 3);
+            let at = |area: Rect| &page.spot(page.hit(area.cx() - r.x, area.cy() - r.y).unwrap()).unwrap().act;
+            assert!(matches!(at(rack.layout.add), Act::NewDesktop));
+            for leaf in &rack.layout.leaves {
+                assert!(matches!(at(leaf.bounds(rack.layout.stage)), Act::Browse(i) if *i == leaf.index));
+            }
+            assert_eq!(page.out.spots.iter().any(|s| matches!(s.act, Act::GoDesktop)), i != 1);
+            if start {
+                rack.close(scale, true)?;
+                rack.place(&cx, views::topic::VIEW, true, false)?;
+                assert!(rack.closing.is_none());
+            }
+        }
+    }
+    assert_eq!(local, st.wins);
+    // A search can point to a different desktop without supplying any of its live pictures.
+    st.desktops.shown = 3;
+    st.switch.clear();
+    for (query, next) in [("cargo", Some(1)), ("absent", None)] {
+        st.drafts.insert(Field::Filter, TextBox { text: query.into(), ..Default::default() });
+        assert_eq!(st.next_hit(), next);
+        let cx = Cx { gfx: &gfx, st: &st, motion: Default::default(), ctx, scale, lens: &lens };
+        let r = views::fold::layout(&st, ctx, false).sheet;
+        let s = Surface::new(&cx, &style, (1920., 1200.), &What::Switcher, r, (0.5, 0.5))?;
+        assert!(s.page.out.thumbs.is_empty());
+        assert_eq!(s.page.out.spots.iter().find_map(|s| if let Act::NextHit(i) = s.act { Some(i) } else { None }), next);
+    }
+    st.desktops.shown = 2;
+    st.switch_mode = SwitchMode::AltTab;
+    assert_eq!(st.switch_windows(), local);
+    Ok(())
+}
+
+#[test]
+fn moving_the_choice_only_paints_the_raised_tile_and_its_button() -> Result<()> {
+    use crate::surface::{Cx, Surface};
+    use smooth_compose::{parts::Lens, Backdrop, GlassStyle};
+    let _queue = unsafe {
+        RoInitialize(RO_INIT_SINGLETHREADED)?;
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    };
+    let gfx = Gfx::new()?;
+    let lens = Lens::new(&gfx)?;
+    let mut st = demo(true, None, None);
+    let ctx = Ctx { w: 1440., h: 900., apps: 0, monitor: 1 };
+    let scale = 1.25;
+    let style = GlassStyle::new(&gfx, Backdrop::Solid, scale, 0.)?;
+    for reduced in [false, true] {
+        let motion = smooth_motion::Motion { reduced, ..Default::default() };
+        let (w, h) = views::switcher::size(&st, ctx);
+        let area = rect(0., 0., w, h);
+        let mut surface = None::<Surface>;
+        for i in (0..st.switch.len()).chain([0, 0]) {
+            st.selected = i;
+            let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale, lens: &lens };
+            let fresh = Surface::new(&cx, &style, (1800., 1125.), &What::Switcher, area, (0.5, 0.5))?;
+            let Some(s) = &mut surface else {
+                surface = Some(fresh);
+                continue;
+            };
+            gfx.work.take();
+            s.update(&cx, &What::Switcher, area, views::topic::VIEW, None)?;
+            assert!(gfx.work.get().0 <= if reduced { 1 } else { 2 });
+            let (a, b) = (&s.page.out, &fresh.page.out);
+            assert_eq!((a.chosen, &a.thumbs), (b.chosen, &b.thumbs));
+            assert_eq!(a.spots.len(), b.spots.len());
+            for (got, want) in a.spots.iter().zip(&b.spots) {
+                assert_eq!((got.role, got.r, &got.label, got.glow), (want.role, want.r, &want.label, want.glow));
+                assert!(matches!((&got.act, &want.act), (Act::Window(x), Act::Window(y)) | (Act::CloseWindow(x), Act::CloseWindow(y)) if x == y));
+            }
+        }
+        st.drafts.insert(Field::Filter, TextBox::new("a"));
+    }
+    Ok(())
+}
+
+#[test]
+fn switcher_keeps_live_pictures_out_of_buttons() -> Result<()> {
+    let _queue = unsafe {
+        RoInitialize(RO_INIT_SINGLETHREADED)?;
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    };
+    let gfx = Gfx::new()?;
+    for (dark, width, scale) in [(true, 1440., 1.), (false, 480., 1.25)] {
+        let mut st = demo(dark, None, None);
+        let ctx = Ctx { w: width, h: 900., apps: 0, monitor: 1 };
+        for (i, key) in st.owner.values().enumerate() {
+            let bgra = [40, (45 + i * 25) as u8, 230, 255].repeat(64);
+            st.icons.borrow_mut().insert(key.clone(), Some(Bitmap::new(8, 8, bgra)));
+        }
+        let (w, h) = views::switcher::size(&st, ctx);
+        let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+        let mut first = None;
+        for i in 0..st.switch.len() {
+            st.selected = i;
+            let mut out = Out::default();
+            gfx.offscreen(pw, ph, scale, |p| {
+                let panel = rect(0., 0., w, h);
+                glass(p, &st, panel, &What::Switcher);
+                out = view(p, &st, ctx, &What::Switcher, panel);
+            })?;
+            let spots = &out.spots;
+            assert_eq!(spots.len(), st.switch.len() + 1);
+            assert_eq!(spots[i].role, Role::Radio(true));
+            assert!(matches!(spots.last().unwrap().act, Act::CloseWindow(h) if h == st.switch[i]));
+            assert_eq!(out.thumbs.len(), st.switch.len());
+            assert_eq!(first.get_or_insert_with(|| out.thumbs.clone()), &out.thumbs);
+            let (tile, _) = out.chosen.unwrap();
+            let close = spots.last().unwrap().r;
+            let k = growth(tile);
+            for (_, pic) in &out.thumbs {
+                if tile.contains(pic.cx(), pic.cy()) {
+                    assert!(tile.cy() + (pic.bottom() - tile.cy()) * k <= close.y);
+                }
+            }
+        }
+    }
+    Ok(())
 }

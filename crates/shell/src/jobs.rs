@@ -22,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
 pub enum Msg {
+    Desktops(crate::desktops::Snapshot),
+    Arrived(Arc<AtomicBool>, Option<crate::desktops::Landing>),
     Key(os::keys::Key),
     Cleaner(bool),
     /// What was to be written to disk was, or could not be.
@@ -36,6 +38,7 @@ pub enum Msg {
     Net(os::net::Net),
     Screens(Vec<os::power::Screen>),
     InUse(os::privacy::InUse),
+    WallpaperChanged,
     Notes(os::notify::Event),
     /// Somebody calls on Discord, and Discord itself says nothing.
     Call(os::notify::Note),
@@ -609,19 +612,45 @@ fn session_limits_find_the_last_report_across_read_boundaries() {
 
 /// `screens`: the ones that need a blurred picture, as id, x, y, width, height.
 pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i32, i32)>) {
+    // A large picture takes a while, and by then there may be another. The last one asked for counts.
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    let turn = TURN.fetch_add(1, SeqCst) + 1;
     let link = link.clone();
     thread("wallpaper", move || {
-        let small = os::wallpaper::pixels(&os::wallpaper::current(main.0, main.1), 320, 180);
-        let accent = smooth_core::color::accent(&small.rgba());
-        let blurred = screens
-            .into_iter()
-            .map(|(id, x, y, w, h)| {
-                let mut p = os::wallpaper::pixels(&os::wallpaper::current(x + w / 2, y + h / 2), (w / 8).max(1) as u32, (h / 8).max(1) as u32);
+        let primary = os::wallpaper::current(main.0, main.1);
+        let mut groups = std::collections::HashMap::<_, Vec<_>>::new();
+        for (id, x, y, w, h) in screens {
+            let centre = (x + w / 2, y + h / 2);
+            let picture = if centre == main { primary.clone() } else { os::wallpaper::current(centre.0, centre.1) };
+            groups.entry(picture).or_default().push((id, (w / 8).max(1) as u32, (h / 8).max(1) as u32));
+        }
+        let mut blurred = vec![];
+        let mut render = |pixels: &dyn Fn(u32, u32) -> Pixels, screens: Vec<_>| {
+            for (id, w, h) in screens {
+                let mut p = pixels(w, h);
                 p.blur(9);
-                (id, p)
-            })
-            .collect();
-        link.send(Msg::Wallpaper(small, accent, blurred));
+                blurred.push((id, p));
+            }
+        };
+        let small = {
+            if TURN.load(SeqCst) != turn {
+                return;
+            }
+            let targets = groups.remove(&primary).unwrap_or_default();
+            let pixels = os::wallpaper::reductions(&primary, !targets.is_empty());
+            render(&pixels, targets);
+            pixels(320, 180)
+        };
+        for (picture, targets) in groups {
+            if TURN.load(SeqCst) != turn {
+                return;
+            }
+            render(&os::wallpaper::reductions(&picture, targets.len() > 1), targets);
+        }
+        let accent = smooth_core::color::accent(&small.rgba());
+        if TURN.load(SeqCst) == turn {
+            link.send(Msg::Wallpaper(small, accent, blurred));
+        }
     });
 }
 

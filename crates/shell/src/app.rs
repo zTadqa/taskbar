@@ -39,6 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Tick {
     /// The Start menu of Windows has been sent away; is the keyboard ours yet?
     Claim,
+    /// A panel was opened with a key; is the keyboard ours yet?
+    Early,
     Minute,
     Second,
     Stats,
@@ -94,6 +96,8 @@ pub enum Tick {
     Save,
     Restyle,
     Display,
+    /// Windows has finished writing down the new picture.
+    Wallpaper,
     Trim,
     /// The second click of a double click on a tray icon did not come.
     TrayClick,
@@ -148,6 +152,7 @@ struct Passing {
 }
 
 pub struct Services {
+    pub desktops: Sender<(i32, i32)>,
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
@@ -256,6 +261,9 @@ pub struct App {
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
     pub switch_all: Vec<isize>,
+    pub recent: Vec<isize>,
+    /// What Windows was told last about its banners.
+    banners: Option<bool>,
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
@@ -319,6 +327,7 @@ impl App {
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         let to = Services {
+            desktops: crate::desktops::worker(&link),
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net)),
@@ -387,6 +396,8 @@ impl App {
             tray_click: None,
             starting: vec![],
             switch_all: vec![],
+            recent: vec![],
+            banners: None,
             pasting: None,
             flight: None,
             shots: Default::default(),
@@ -415,6 +426,7 @@ impl App {
         util::thread("memory task", move || report(os::clean_task::installed()));
         a.refresh_apps();
         a.wallpaper();
+        os::wallpaper::watch(a.link.post(|()| Msg::WallpaperChanged));
         a.power();
         let now = Instant::now();
         for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
@@ -804,16 +816,19 @@ impl App {
             Tick::Icons => self.dirty |= topic::ICONS,
             Tick::Restyle => self.restyle(),
             Tick::Display => self.rebuild(),
+            Tick::Wallpaper => self.wallpaper(),
             Tick::Trim => {
                 if self.shown.panel.is_none() {
                     self.thin_out();
                     // Only panels use these thumbnails. Release both decoded pixels and uploads.
                     self.st.icons.borrow_mut().retain(|key, _| !key.starts_with("preview:") && !key.starts_with("wall:"));
+                    self.screens.iter_mut().for_each(Overlay::trim);
                     self.gfx.trim();
                     util::give_back();
                 }
             }
             Tick::Claim => self.claim(),
+            Tick::Early => self.catch_up(),
             Tick::Board => {
                 self.replace_switcher();
             }
@@ -837,7 +852,7 @@ impl App {
                 }
                 // Clicking anywhere else closes what is open.
                 let dismiss = match self.panel() {
-                    Some(What::Switcher) => self.st.switch_mode == SwitchMode::WinTab && self.screen(self.st.monitor).is_some_and(|s| s.input == h),
+                    Some(What::Switcher) => self.st.switch_mode == SwitchMode::WinTab && self.st.desktops.pending.is_none() && self.screen(self.st.monitor).is_some_and(|s| s.input == h),
                     Some(What::Welcome(_)) | None => false,
                     _ => true,
                 };
@@ -856,14 +871,16 @@ impl App {
             Ev::Settings(what) => {
                 // SPI_SETDESKWALLPAPER
                 if what == 0x14 {
-                    self.wallpaper();
+                    self.later(Tick::Wallpaper, 300);
                 }
                 let look = util::system_look();
                 if look != self.st.look {
                     self.st.look = look;
                     self.look();
                     self.restyle();
-                    self.wallpaper();
+                    if !self.waiting(Tick::Wallpaper) {
+                        self.wallpaper();
+                    }
                 }
                 self.after(Tick::Display, 400);
             }
@@ -998,6 +1015,10 @@ impl App {
         if self.screens.iter().any(|s| s.input == h) || h == 0 {
             return;
         }
+        if self.st.owner.contains_key(&h) && self.recent.first() != Some(&h) {
+            self.recent.retain(|w| *w != h);
+            self.recent.insert(0, h);
+        }
         if self.st.active != h {
             self.screen_time();
             self.st.active = h;
@@ -1011,6 +1032,8 @@ impl App {
         let st = &mut self.st;
         match m {
             Msg::Key(k) => self.key(k),
+            Msg::Desktops(data) => self.receive_desktops(data),
+            Msg::Arrived(ticket, landing) => self.desktop_arrived(ticket, landing),
             Msg::Players(players) => {
                 st.players = players;
                 self.dirty |= topic::PLAYERS;
@@ -1055,6 +1078,7 @@ impl App {
                     self.dirty |= topic::SOUND;
                 }
             }
+            Msg::WallpaperChanged => self.later(Tick::Wallpaper, 300),
             Msg::InUse(v) => {
                 st.in_use = v;
                 self.dirty |= topic::PRIVACY;
@@ -1070,7 +1094,12 @@ impl App {
                 }
             }
             Msg::Tray(e) => self.tray(e),
-            Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
+            Msg::Windows(wins::Change::List) => {
+                if st.switch_mode == SwitchMode::WinTab && st.desktops.pending.is_none() {
+                    self.refresh_desktops();
+                }
+                self.after(Tick::Windows, 40);
+            }
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
                 self.keep_keys();
@@ -1380,6 +1409,7 @@ impl App {
         let v = if self.wallpaper_glass() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
         let main = self.screens.first().map_or((0, 0), |s| (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2));
         jobs::wallpaper(&self.link, main, v);
+        let _ = self.to.desktops.send(main);
     }
 
     fn monitors(&self) -> Vec<util::Monitor> {
@@ -1530,21 +1560,7 @@ impl App {
     pub fn windows(&mut self) {
         let list = self.lister.list();
         let st = &mut self.st;
-        let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
-        let mut owner = HashMap::new();
-        for w in &list {
-            let own = smooth_core::tasks::own_shortcut(&w.aumid, &st.shortcuts, &apps).map(str::to_string);
-            let app = || smooth_core::tasks::match_app(&w.aumid, &w.exe, &apps).map(|i| st.apps[i].id.clone());
-            let id = own.or_else(app).unwrap_or_else(|| {
-                // A pinned program that is not in the app list goes by its path.
-                if !w.exe.is_empty() {
-                    w.exe.clone()
-                } else {
-                    w.aumid.clone()
-                }
-            });
-            owner.insert(w.hwnd, id);
-        }
+        let owner = st.owners(&list);
         let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
         let pins = st.pins().to_vec();
         if st.cfg.bar.pins.is_none() && self.pins_were != pins {
@@ -1566,6 +1582,13 @@ impl App {
         }
         if tasks != st.tasks || list != st.wins {
             self.dirty |= topic::APPS;
+        }
+        self.recent.retain(|h| owner.contains_key(h));
+        if st.switch_mode != SwitchMode::Idle && (st.switch_mode != SwitchMode::WinTab || st.desktops.here()) && st.desktops.pending.is_none() {
+            let chosen = st.switch.get(st.selected).copied();
+            self.switch_all.retain(|h| owner.contains_key(h));
+            st.switch.retain(|h| owner.contains_key(h));
+            st.selected = chosen.and_then(|h| st.switch.iter().position(|v| *v == h)).unwrap_or_else(|| st.selected.min(st.switch.len().saturating_sub(1)));
         }
         st.attention.retain(|h| owner.contains_key(h));
         st.hidden.retain(|h| owner.contains_key(h));
@@ -1906,6 +1929,11 @@ impl App {
     /// this time: with it the keys come back, the release of Alt too. Says whether it is about that.
     fn replace_switcher(&mut self) -> bool {
         use keys::{Board, Front};
+        // Task View after Win+Tab: the hook is gone, or a program that runs as administrator was in front.
+        if self.board.is_none() && !keys::alt_held() && !self.game && !self.run.trial && !self.run.hands_off && wins::windows_switcher(wins::foreground()) {
+            keys::lost();
+            self.renew_keys();
+        }
         if self.run.trial || self.run.hands_off || self.game || !self.st.cfg.general.alt_tab || self.board_lost > 2 {
             return false;
         }
@@ -2170,7 +2198,16 @@ impl App {
                 }
             }
         }
+        self.banners();
         self.dirty |= topic::NOTES;
+    }
+    /// Only while ours really appear may those of Windows stay away.
+    fn banners(&mut self) {
+        let a = &self.st.cfg.alerts;
+        let on = a.only_ours && a.place != NotePlace::Nowhere && !self.st.notes_denied;
+        if !self.run.trial && !self.run.hands_off && self.banners.replace(on) != Some(on) {
+            os::banners::only_ours(on);
+        }
     }
     pub fn quiet(&self) -> bool {
         self.st.cfg.alerts.do_not_disturb || self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none())
@@ -2477,6 +2514,9 @@ impl App {
             self.take_over();
             self.look_around();
         }
+        if was.alerts != now.alerts {
+            self.banners();
+        }
         if was.games != now.games {
             self.look_around();
         }
@@ -2583,6 +2623,7 @@ impl App {
         self.screens.clear();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
+            os::banners::restore();
         }
     }
 

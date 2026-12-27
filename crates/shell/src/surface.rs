@@ -106,6 +106,9 @@ impl Raised {
             });
         })?;
         self.icons[0].show(cx, &l.visual, buttons, cx.scale * g, None)?;
+        if *w == What::Switcher && cx.st.switch_mode == crate::state::SwitchMode::WinTab {
+            crate::rack::shadow(&l.visual, cx.scale, 32., 5., views::fold::glow(cx.st))?;
+        }
         if was != to {
             let (v, size, at) = (&l.visual, l.visual.Size()?, px(r, cx.scale));
             v.SetOffset(Vector3 { X: (at.cx() - size.X / 2.0).round(), Y: (at.cy() - size.Y / 2.0).round(), Z: 0.0 })?;
@@ -490,6 +493,9 @@ pub struct Page {
     size: Rect,
     body: Option<Body>,
     hover: Option<Frame>,
+    tiles: Vec<SpriteVisual>,
+    footer: Option<SpriteVisual>,
+    glint: Option<(Frame, CompositionRadialGradientBrush, Rect)>,
     raised: Option<Raised>,
     focus: Option<Frame>,
     caret: Option<Caret>,
@@ -528,6 +534,9 @@ impl Page {
             size: Rect::default(),
             body: None,
             hover: None,
+            tiles: vec![],
+            footer: None,
+            glint: None,
             raised: None,
             focus: None,
             caret: None,
@@ -552,6 +561,9 @@ impl Page {
         self.held.is_none() && self.pressed.is_none() && !self.turned
     }
     pub fn clear_highlights(&mut self) {
+        if let Some((f, _, _)) = self.glint.take() {
+            self.drop_part(&f.visual);
+        }
         for f in [self.hover.take(), self.focus.take()].into_iter().flatten() {
             self.drop_part(&f.visual);
         }
@@ -600,7 +612,10 @@ impl Page {
         let p = px(at, k);
         let (quick, fresh) = (matches!(w, What::Quick(_)), self.size == Rect::default());
         let resized = (p.w, p.h) != (self.size.w, self.size.h);
-        if resized || swap {
+        let new_choice = *w == What::Switcher
+            && self.dealt.is_some()
+            && self.out.spots.iter().any(|s| s.role == crate::ui::Role::Radio(true) && matches!(s.act, Act::Window(h) if Some(&h) != cx.st.switch.get(cx.st.selected)));
+        if resized || swap || new_choice {
             self.settle()?;
         }
         if resized {
@@ -617,8 +632,13 @@ impl Page {
         self.chrome.paint(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
             ui.live = moving(w, Moving::Under);
-            ui.ink = (!cx.motion.reduced).then(Default::default);
-            views::draw(&mut ui, w);
+            let fold = *w == What::Switcher && cx.st.switch_mode == crate::state::SwitchMode::WinTab;
+            ui.ink = (!cx.motion.reduced && !fold).then(Default::default);
+            if *w == What::Switcher {
+                views::switcher::paint(&mut ui, true);
+            } else {
+                views::draw(&mut ui, w);
+            }
             buttons = Button::collect(&mut ui, w, rect(0., 0., at.w, at.h));
             out = ui.out;
         })?;
@@ -633,6 +653,9 @@ impl Page {
             }
         }
         self.out = out;
+        if *w == What::Switcher {
+            self.tile_slices(cx)?;
+        }
         arrange(cx, &mut self.plates, &self.out.plates, resized)?;
         if self.out.chosen.is_some() && self.raised.is_none() {
             self.raised = Some(Raised::new(cx, &self.root)?);
@@ -688,6 +711,112 @@ impl Page {
             self.focus(cx, w, None)?;
             if quick {
                 self.deal(cx, list)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the filter on the original visual and show each tile from the same surface.
+    /// Round outwards so the antialiased edge survives fractional screen scales.
+    fn tile_slices(&mut self, cx: &Cx) -> Result<()> {
+        let kids = self.chrome.visual.Children()?;
+        for tile in self.tiles.drain(..) {
+            kids.Remove(&tile)?;
+        }
+        if let Some(v) = self.footer.take() {
+            kids.Remove(&v)?;
+        }
+        let Some((chosen, _)) = self.out.chosen else { return Ok(()) };
+        let fold = cx.st.switch_mode == crate::state::SwitchMode::WinTab;
+        if fold {
+            let h = self.size.h;
+            let band = (82. * cx.scale).min(h * 82. / 360.).floor();
+            let foot = slice(cx.gfx, &self.chrome, rect(0., h - band, self.size.w, band))?;
+            kids.InsertAtBottom(&foot)?;
+            self.footer = Some(foot);
+            self.chrome.visual.SetSize(Vector2 { X: self.size.w, Y: (band * 92. / 82.).floor() })?;
+        }
+        for spot in &self.out.spots {
+            if !matches!(spot.act, Act::Window(_)) {
+                continue;
+            }
+            let selected = spot.role == crate::ui::Role::Radio(true);
+            let r = if selected { chosen } else { spot.r }.scale(cx.scale);
+            let (x, y) = (r.x.floor(), r.y.floor());
+            if !fold && self.tiles.is_empty() {
+                self.chrome.visual.SetSize(Vector2 { X: self.chrome.visual.Size()?.X, Y: y })?;
+            }
+            let tile = slice(cx.gfx, &self.chrome, rect(x, y, r.right().ceil() - x, r.bottom().ceil() - y))?;
+            if fold {
+                crate::rack::shadow(&tile, cx.scale, 17., 7., smooth_core::color::rgb(0x020618).alpha(0.46))?;
+            }
+            tile.SetIsVisible(!selected)?;
+            kids.InsertAtBottom(&tile)?;
+            self.tiles.push(tile);
+        }
+        Ok(())
+    }
+
+    fn choose(&mut self, cx: &Cx, at: Rect) -> Result<bool> {
+        use crate::ui::Role;
+        let Some((old, _)) = self.out.chosen else { return Ok(false) };
+        if cx.st.switch_mode == crate::state::SwitchMode::WinTab {
+            let f = views::fold::layout(cx.st, cx.ctx, false);
+            for s in &mut self.out.spots {
+                let r = match s.act {
+                    Act::Browse(i) => f.leaves.iter().find(|l| l.index == i).map(|l| l.bounds(f.stage)),
+                    Act::NewDesktop => Some(f.add),
+                    _ => continue,
+                };
+                let Some(r) = r else { return Ok(false) };
+                s.r = r.offset(-f.sheet.x, -f.sheet.y);
+            }
+        }
+        let spots = &self.out.spots;
+        let n = cx.st.selected;
+        if self.chrome.stale() || n >= self.tiles.len() || self.tiles.len() != cx.st.switch.len() || !spots.iter().zip(&cx.st.switch).all(|(s, h)| matches!(s.act, Act::Window(w) if w == *h)) {
+            return Ok(false);
+        }
+        let Some(was) = spots.iter().position(|s| s.role == Role::Radio(true)) else { return Ok(false) };
+        if was == n {
+            return Ok(true);
+        }
+        let next = spots[n].r;
+        self.settle()?;
+        self.tiles[was].SetIsVisible(true)?;
+        self.tiles[n].SetIsVisible(false)?;
+        let out = &mut self.out;
+        self.raised.as_mut().unwrap().show(cx, &What::Switcher, Some(next), (at.w, at.h), |ui| {
+            views::switcher::draw(ui);
+            out.chosen = ui.out.chosen;
+            out.spots[was].r = old;
+            out.spots[was].role = Role::Radio(false);
+            out.spots[n] = ui.out.spots[0].clone();
+            let mut close = ui.out.spots[1].clone();
+            close.r = views::switcher::close_hit(next, close.r);
+            close.glow = Some(close.r.h / 2.);
+            *out.spots.last_mut().unwrap() = close;
+        })?;
+        Ok(true)
+    }
+
+    /// The captions and live pictures come up together, in the same order.
+    pub fn land(&self, st: &State, k: f32, turn: bool) -> Result<()> {
+        for (i, (&hwnd, tile)) in st.switch.iter().zip(&self.tiles).enumerate() {
+            let v = if i == st.selected { self.raised.as_ref().map_or(tile, |r| &r.layers[0].visual) } else { tile };
+            let minimized = st.switch_windows().iter().any(|w| w.hwnd == hwnd && w.minimized);
+            let (delay, time) = if turn {
+                (smooth_motion::lift::stagger(i), smooth_motion::lift::RISE)
+            } else if minimized {
+                (0.06, 0.18)
+            } else {
+                (0.08, 0.12)
+            };
+            let wait = Duration::from_secs_f32(delay);
+            fade(v, Some(0.), 1., Duration::from_secs_f32(time), wait)?;
+            if turn || minimized {
+                let y = v.Offset()?.Y;
+                go(v, h!("Offset.Y"), Some(y + if turn { 16. } else { 14. } * k), y, Some(Spring::new(36., 1.)), wait)?;
             }
         }
         Ok(())
@@ -901,9 +1030,11 @@ impl Page {
                         live.target = Some((r.x, r.y));
                     }
                     if fresh && !first {
-                        fade(holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                        // The glass opens first: an app that comes at the end of the row would stand beside it.
+                        let after = if s.magnify { cx.motion.content_in() } else { Duration::ZERO };
+                        fade(holder, Some(0.0), 1.0, cx.motion.content_in(), after)?;
                         if !matches!(s.draw, Drawn::Mist(..)) {
-                            scale(&l.visual, Some(0.35), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                            scale(&l.visual, Some(0.35), 1.0, cx.motion.bounce(), after)?;
                         }
                     }
                 }
@@ -915,10 +1046,15 @@ impl Page {
         for (_, l) in old {
             // Mist clears where it stands.
             let mist = matches!(l.sprite.draw, Drawn::Mist(..));
+            let mut host = &self.above;
             let v: Visual = match (&l.pic, &l.dot) {
                 (Some((holder, l)), _) => {
                     if !mist {
                         zoom(&l.visual, None, 0.4, out)?;
+                        // The row closes over it, so from here on the glass cuts it off.
+                        kids.Remove(holder)?;
+                        self.root.Children()?.InsertAtTop(holder)?;
+                        host = &self.root;
                     }
                     holder.cast()?
                 }
@@ -926,7 +1062,7 @@ impl Page {
                 _ => continue,
             };
             fade(&v, None, 0.0, out, Duration::ZERO)?;
-            self.gone.push((self.above.clone(), v, Instant::now() + out));
+            self.gone.push((host.clone(), v, Instant::now() + out));
         }
         Ok(())
     }
@@ -1110,6 +1246,37 @@ impl Page {
         Ok(())
     }
 
+    pub fn glint(&mut self, cx: &Cx, at: Option<(f32, f32)>) -> Result<()> {
+        let over = at.and_then(|(x, y)| {
+            let spot = self.out.spots.iter().find(|s| matches!(s.act, Act::Window(_)) && s.r.contains(x, y))?;
+            Some((spot.r, x, y))
+        });
+        let Some((r, x, y)) = over else {
+            if let Some((f, _, _)) = &self.glint {
+                f.hide(cx.motion.content_out())?;
+            }
+            return Ok(());
+        };
+        let k = cx.scale;
+        if self.glint.is_none() {
+            let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 1.4 * k, Color::WHITE)?;
+            let light = f.highlight(cx.gfx)?;
+            self.root.Children()?.InsertAtTop(&f.visual)?;
+            self.glint = Some((f, light, Rect::default()));
+        }
+        let (f, light, last) = self.glint.as_mut().unwrap();
+        let r = px(r, k);
+        if r != *last || f.at().is_none() {
+            // Even at the centre of a large tile the light should still touch the rim.
+            let reach = (r.w.min(r.h) * 0.86).max(95.0 * k);
+            light.SetEllipseRadius(Vector2 { X: reach, Y: reach })?;
+            f.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+            f.go(rect(0., 0., r.w, r.h), (crate::ui::SHOT + 2.0) * k, None, cx.motion.content_out())?;
+            *last = r;
+        }
+        light.SetEllipseCenter(Vector2 { X: x * k - r.x, Y: y * k - r.y })
+    }
+
     pub fn hover(&mut self, cx: &Cx, p: Option<Place>) -> Result<()> {
         let k = cx.scale;
         let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
@@ -1278,16 +1445,25 @@ pub struct Surface {
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
+        let mut s = Self::blank(cx, style, overlay, what, r, anchor)?;
+        s.page.paint(cx, what, r, false)?;
+        s.page.deal(cx, None)?;
+        Ok(s)
+    }
+
+    /// Allocate the visual tree without drawing any window titles or pictures.
+    pub fn blank(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
         let glass = Glass::new(cx.gfx, overlay)?;
         if matches!(what, What::Menu(_)) {
             glass.over()?;
         }
         glass.style(style, &views::glass_palette(cx.st, what), matches!(what, What::Island(_)))?;
+        if *what == What::Switcher && cx.st.switch_mode == crate::state::SwitchMode::WinTab {
+            glass.clear_panel(true)?;
+        }
         glass.set_anchor(anchor.0, anchor.1)?;
-        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], restyled: false, rect: r };
+        let s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], restyled: false, rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
-        s.page.paint(cx, what, r, false)?;
-        s.page.deal(cx, None)?;
         Ok(s)
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
@@ -1302,6 +1478,9 @@ impl Surface {
         let key = views::key(cx.st, what);
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
+        if *what == What::Switcher || self.what == What::Switcher {
+            self.glass.clear_panel(*what == What::Switcher && cx.st.switch_mode == crate::state::SwitchMode::WinTab)?;
+        }
         if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
             change = views::Change::Page;
         }
@@ -1366,6 +1545,11 @@ impl Surface {
         } else if !restyled {
             match (what, dirty & views::topics(cx.st, what), &mut self.page.body) {
                 (_, 0, _) => {}
+                (What::Switcher, views::topic::VIEW, _) => {
+                    if !self.page.choose(cx, r)? {
+                        self.page.paint(cx, what, r, false)?;
+                    }
+                }
                 (What::Start, views::topic::ICONS, Some(b)) if !cx.motion.reduced => b.pictures(cx)?,
                 (What::Quick(Quick::Main), views::topic::SOUND, None) if cx.st.sliding && !cx.motion.reduced => {
                     if !self.page.sliders(cx)? {
@@ -1381,6 +1565,9 @@ impl Surface {
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
         self.glass.style(style, &views::glass_palette(cx.st, &self.what), matches!(self.what, What::Island(_)))?;
+        if self.what == What::Switcher && cx.st.switch_mode == crate::state::SwitchMode::WinTab {
+            self.glass.clear_panel(true)?;
+        }
         if cx.motion.reduced && self.glass.visible() {
             self.glass.show()?;
         }

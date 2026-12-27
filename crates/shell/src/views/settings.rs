@@ -436,13 +436,13 @@ fn rows(l: &mut List, p: Page) {
             if st.notes_denied {
                 l.button(tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"), tr("Open settings"), Act::Url("ms-settings:privacy-notifications".into()));
             }
-            l.button(tr("Windows shows its own banners too"), tr("You can switch them off there"), tr("Open settings"), Act::Url("ms-settings:notifications".into()));
+            l.toggle(tr("Only from Smooth"), tr("Windows keeps its own banners to itself. Alarms still ring there."), cfg.alerts.only_ours, |c| c.alerts.only_ours ^= true);
         }
         Page::Keys => {
             l.section(tr("Taken over from Windows"));
             l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+B, Win+S"), cfg.general.win_key, |c| c.general.win_key ^= true);
             l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del closes"), cfg.general.alt_tab, |c| c.general.alt_tab ^= true);
-            l.toggle("Win+Tab", tr("Keep the switcher open. Turn off for Task View."), cfg.general.win_tab, |c| c.general.win_tab ^= true);
+            l.toggle("Win+Tab", tr("Browse desktops. Turn off for Task View."), cfg.general.win_tab, |c| c.general.win_tab ^= true);
             l.toggle(tr("Volume keys"), tr("The pill shows the volume instead of the Windows bubble"), cfg.general.media_keys, |c| c.general.media_keys ^= true);
             l.toggle(
                 "Win+V",
@@ -459,7 +459,7 @@ fn rows(l: &mut List, p: Page) {
                 ("Win + B", tr("Apps in the background")),
                 ("Win + V", tr("What you copied")),
                 ("Alt + Tab", tr("Switch windows")),
-                ("Win + Tab", tr("Keep the window switcher open")),
+                ("Win + Tab", tr("Browse windows and desktops")),
                 ("Ctrl + ↵", tr("Open a result as administrator")),
                 ("Esc", tr("Close")),
             ] {

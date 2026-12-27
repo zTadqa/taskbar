@@ -2,34 +2,139 @@
 
 pub fn fold(c: char) -> char {
     match c.to_lowercase().next().unwrap_or(c) {
-        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' | 'ạ'..='ặ' => 'a',
         'ć' | 'ç' | 'č' => 'c',
-        'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' => 'e',
-        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'đ' => 'd',
+        'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ẹ'..='ệ' => 'e',
+        'í' | 'ì' | 'î' | 'ï' | 'ĩ' | 'ỉ'..='ị' => 'i',
         'ł' => 'l',
         'ń' | 'ñ' | 'ň' => 'n',
-        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'o',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ơ' | 'ọ'..='ợ' => 'o',
         'ś' | 'š' | 'ß' => 's',
-        'ú' | 'ù' | 'û' | 'ü' | 'ů' => 'u',
+        'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ũ' | 'ư' | 'ụ'..='ự' => 'u',
         'ź' | 'ż' | 'ž' => 'z',
-        'ý' | 'ÿ' => 'y',
+        'ý' | 'ÿ' | 'ỳ'..='ỹ' => 'y',
         c => c,
     }
 }
 
 /// Higher is better; `None` when `query` does not match. Every query word must match somewhere.
 pub fn score(query: &str, name: &str) -> Option<i32> {
-    let name: Vec<char> = name.chars().collect();
-    let low: Vec<char> = name.iter().map(|&c| fold(c)).collect();
-    let start = |i: usize| i == 0 || !low[i - 1].is_alphanumeric() || (name[i].is_uppercase() && name[i - 1].is_lowercase()) || (low[i].is_ascii_digit() && !low[i - 1].is_ascii_digit());
-    let mut total = 0;
-    let mut any = false;
-    for word in query.split_whitespace() {
-        any = true;
-        let q: Vec<char> = word.chars().map(fold).collect();
-        total += word_score(&q, &low, &start)?;
+    scorer(query)(name)
+}
+
+/// Fold the words and recognise input-method marks once for the whole list.
+pub fn scorer(query: &str) -> impl Fn(&str) -> Option<i32> {
+    let words: Vec<_> = query
+        .split_whitespace()
+        .filter_map(|word| {
+            let q: Vec<_> = word.chars().filter(|c| !loose(*c)).map(fold).collect();
+            let want = word.chars().fold(0, |m, c| m | marks(c));
+            let horned = word.chars().next().is_some_and(|c| marks(c) & HORN != 0);
+            (!q.is_empty()).then_some((q, want, horned))
+        })
+        .collect();
+    move |name| {
+        let name: Vec<char> = name.chars().filter(|c| !loose(*c)).collect();
+        let low: Vec<char> = name.iter().map(|&c| fold(c)).collect();
+        let start = |i: usize| i == 0 || !low[i - 1].is_alphanumeric() || (name[i].is_uppercase() && name[i - 1].is_lowercase()) || (low[i].is_ascii_digit() && !low[i - 1].is_ascii_digit());
+        let mut total = 0;
+        for (q, want, horned) in &words {
+            total += word_score(q, &low, &start).max(retyped_score(*want, *horned, q, &low, &start))?;
+        }
+        (!words.is_empty()).then_some(total - (low.len() as i32) / 4)
     }
-    any.then_some(total - (low.len() as i32) / 4)
+}
+
+/// A mark that is a character of its own, after its letter.
+fn loose(c: char) -> bool {
+    ('\u{300}'..='\u{36f}').contains(&c)
+}
+
+/// The marks a Vietnamese input method can have put on a letter, as bits.
+const TONE: u8 = 1;
+const ROOF: u8 = 2;
+const HORN: u8 = 4;
+const BREVE: u8 = 8;
+const BAR: u8 = 16;
+fn marks(c: char) -> u8 {
+    let c = c.to_lowercase().next().unwrap_or(c);
+    let tone = |plain: &str| if plain.contains(c) { 0 } else { TONE };
+    match c {
+        '\u{302}' => ROOF,
+        '\u{31b}' => HORN,
+        '\u{306}' => BREVE,
+        c if loose(c) => TONE,
+        'đ' => BAR,
+        'â' | 'ấ'..='ậ' | 'ê' | 'ế'..='ệ' | 'ô' | 'ố'..='ộ' => ROOF | tone("âêô"),
+        'ơ' | 'ớ'..='ợ' | 'ư' | 'ứ'..='ự' => HORN | tone("ơư"),
+        'ă' | 'ắ'..='ặ' => BREVE | tone("ă"),
+        c if fold(c) != c => TONE,
+        _ => 0,
+    }
+}
+
+/// With Telex or VNI on, "microsoft" arrives as "micrồt": some letters were taken for marks. So see whether
+/// typing the beginning of a word of the name could have given this.
+fn retyped_score(want: u8, horned: bool, q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option<i32> {
+    if want == 0 {
+        return None;
+    }
+    // A mark can replace one before it, and that key leaves no trace.
+    let spare = want.count_ones() + 1;
+    let first = |i: usize| low[i] == q[0] || (horned && low[i] == 'w');
+    let whole = |end: usize| end == low.len() || !low[end].is_alphanumeric();
+    (0..low.len())
+        .filter(|&i| start(i) && first(i))
+        .filter_map(|i| {
+            let got = if low[i] == q[0] { 0 } else { HORN };
+            let end = retype(&q[1..], &low[i + 1..], want, got, spare, &low[i..i + 1])?;
+            Some(if i == 0 { 740 } else { 540 } + if whole(i + 1 + end) { 40 } else { 0 } + q.len() as i32 * 4)
+        })
+        .max()
+}
+/// How many letters of `name` it takes to type the rest of a word and all its marks. `before`: the letters so far.
+fn retype(q: &[char], name: &[char], want: u8, got: u8, spare: u32, before: &[char]) -> Option<usize> {
+    if q.is_empty() && got & want == want {
+        return Some(0);
+    }
+    let c = *name.first().filter(|c| c.is_alphanumeric() || **c == '-')?;
+    if c == '-' {
+        // Nobody types the one in Wi-Fi.
+        return retype(q, &name[1..], want, got, spare, before).map(|n| n + 1);
+    }
+    let on = |q: &[char], got: u8, spare: u32| {
+        // Only what one word of the name is made of, so this stays short.
+        let mut before = before.to_vec();
+        before.push(c);
+        retype(q, &name[1..], want, got, spare, &before).map(|n| n + 1)
+    };
+    let as_letter = || on(q.get(1..)?, got, spare);
+    let as_mark = || {
+        let of = |l: &str| before.iter().any(|b| l.contains(*b));
+        let vowel = of("aeiouyw");
+        let mark = match c {
+            's' | 'f' | 'r' | 'x' | 'j' | '1'..='5' if vowel => TONE,
+            'a' | 'e' | 'o' if before.contains(&c) => ROOF,
+            '6' if of("aeo") => ROOF,
+            'w' if of("aou") => HORN | BREVE,
+            '7' if of("ou") => HORN,
+            '8' if of("a") => BREVE,
+            'd' | '9' if before.contains(&'d') => BAR,
+            _ => 0,
+        } & want;
+        if mark == 0 || spare == 0 {
+            return None;
+        }
+        on(q, got | mark, spare - 1)
+    };
+    if q.first() == Some(&c) {
+        as_letter().or_else(as_mark)
+    } else if c == 'w' && q.first() == Some(&'u') && want & HORN != 0 {
+        on(&q[1..], got | HORN, spare)
+    } else {
+        as_mark()
+    }
 }
 
 fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option<i32> {
@@ -134,6 +239,64 @@ mod tests {
         assert_eq!(best("qqq", &apps), None);
         assert_eq!(best("", &apps), None);
         assert!(score("steam", "Steam") > score("steam", "Steam Support Center"));
+    }
+    #[test]
+    fn vietnamese_names_need_no_marks() {
+        assert_eq!("Đặng Thị Hường ở Lũy Kỹ".chars().map(fold).collect::<String>(), "dang thi huong o luy ky");
+        assert!(score("tro choi", "Trò chơi").is_some());
+        // The same letters as a letter and its marks, which some keyboards send.
+        assert_eq!(score("\u{300}", "Trò chơi"), None);
+        assert!(score("tro\u{300} cho\u{31b}i", "Trò chơi").is_some());
+    }
+    /// What Telex and VNI make of names that are not Vietnamese.
+    #[test]
+    fn an_input_method_may_have_changed_the_word() {
+        let apps = [
+            "Microsoft Edge",
+            "Microsoft Outlook 2021",
+            "Word",
+            "Discord",
+            "Excel",
+            "Paint",
+            "Google Chrome",
+            "Zoom",
+            "Wi-Fi",
+            "Settings",
+            "Terminal",
+            "Spotify",
+            "Windows Security",
+            "Office 365",
+            "Visual Studio Code",
+        ];
+        for (typed, name) in [
+            ("micrồt", "Microsoft Edge"),
+            ("micrố", "Microsoft Edge"),
+            ("ưỏd", "Word"),
+            ("ưởd", "Word"),
+            ("ưord", "Word"),
+            // These three are what UniKey 4.6 sends.
+            ("ửod", "Word"),
+            ("dícord", "Discord"),
+            ("ừii", "Wi-Fi"),
+            ("díc", "Discord"),
+            ("đỉco", "Discord"),
+            ("ẽc", "Excel"),
+            ("ễcl", "Excel"),
+            ("gôgle", "Google Chrome"),
+            ("zôm", "Zoom"),
+            ("ừi", "Wi-Fi"),
+            ("tẻminal", "Terminal"),
+            ("ưindows", "Windows Security"),
+            ("ưindơs", "Windows Security"),
+            ("mícro", "Microsoft Edge"),
+        ] {
+            assert_eq!(best(typed, &apps), Some(name), "{typed}");
+        }
+        assert_eq!(best("micro\u{302}\u{300}t", &apps), Some("Microsoft Edge"));
+        // Not every mark is an accident.
+        assert_eq!(best("bánh", &apps), None);
+        assert_eq!(best("đ", &["Teams"]), None);
+        assert_eq!(best("tìm", &["Tifm", "Tìm kiếm"]), Some("Tìm kiếm"));
     }
     #[test]
     fn urls_and_shortcuts() {

@@ -213,6 +213,14 @@ impl Glass {
         self.rim.SetIsVisible(false)
     }
 
+    /// The folding desktops supply their own wallpaper and edge behind the page.
+    pub fn clear_panel(&self, clear: bool) -> Result<()> {
+        self.backdrop.SetIsVisible(!clear)?;
+        self.tint.SetIsVisible(!clear)?;
+        self.shadow.SetIsVisible(!clear)?;
+        self.rim.SetIsVisible(!clear)
+    }
+
     /// The colour of the glass and the light on its edge. `bar`: a piece of the bar, not a panel.
     pub fn tint(&self, p: &Palette, bar: bool) -> Result<()> {
         let c = &self.gfx.compositor;
@@ -411,6 +419,15 @@ impl Glass {
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
         zoom(&self.root, Some(0.93), 1.0, time)
+    }
+    /// Reverse an unfinished fade without jumping to full opacity first.
+    pub fn recall(&self, time: Duration) -> Result<()> {
+        self.visible.set(true);
+        self.fade_until.set(None);
+        fade(&self.root, None, 1., time, Duration::ZERO)
+    }
+    pub fn fade_out(&self, time: Duration) -> Result<()> {
+        self.pale(time).map(|_| ())
     }
     pub fn pop_out(&self, time: Duration) -> Result<()> {
         if self.pale(time)? {

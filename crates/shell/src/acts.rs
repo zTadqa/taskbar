@@ -31,6 +31,9 @@ impl App {
             self.close_menu();
         }
         match a {
+            Act::Browse(i) | Act::NextHit(i) => self.browse(i),
+            Act::GoDesktop => self.go_desktop(None, false),
+            Act::NewDesktop => self.go_desktop(None, true),
             Act::None | Act::Slide(_) => {}
             Act::Memory(a) => self.memory_action(a),
             Act::Open(What::Menu(m)) => {
@@ -129,10 +132,12 @@ impl App {
                     self.say(tr("Windows did not allow it"), "");
                 }
             }
+            Act::Window(h) if self.panel() == Some(&What::Switcher) => self.pick_window(h),
             Act::Window(h) => {
                 self.close(false);
                 wins::activate(h);
             }
+            Act::CloseWindow(h) if self.panel() == Some(&What::Switcher) => self.close_switch_window(h),
             Act::CloseWindow(h) => {
                 wins::close(h);
                 self.after(Tick::Windows, 200);

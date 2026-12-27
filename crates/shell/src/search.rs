@@ -1,37 +1,10 @@
 //! What typing in Start finds.
+use crate::pages::{Entry, PAGES};
 use crate::state::*;
 use crate::ui::g;
 use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
 use smooth_core::{calc, quickadd, search};
-
-/// Pages of Windows settings people look for, with words they might type.
-const PAGES: &[(&str, &str, char)] = &[
-    ("Display", "ms-settings:display", g::SCREEN),
-    ("Sound", "ms-settings:sound", g::SPEAKER),
-    ("Bluetooth and devices", "ms-settings:bluetooth", g::BLUETOOTH),
-    ("Wi-Fi", "ms-settings:network-wifi", g::WIFI[4]),
-    ("Network and internet", "ms-settings:network", g::NETWORK),
-    ("Wallpaper", "ms-settings:personalization-background", g::PICTURE),
-    ("Colours", "ms-settings:personalization-colors", g::BRUSH),
-    ("Installed apps", "ms-settings:appsfeatures", g::APPS),
-    ("Default apps", "ms-settings:defaultapps", g::APPS),
-    ("Startup apps", "ms-settings:startupapps", g::APPS),
-    ("Windows Update", "ms-settings:windowsupdate", g::RESTART),
-    ("Power and sleep", "ms-settings:powersleep", g::POWER),
-    ("Storage", "ms-settings:storagesense", g::DISK),
-    ("Mouse", "ms-settings:mousetouchpad", g::SETTINGS),
-    ("Keyboard", "ms-settings:easeofaccess-keyboard", g::KEYBOARD),
-    ("Language and region", "ms-settings:regionlanguage", g::GLOBE),
-    ("Date and time", "ms-settings:dateandtime", g::CLOCK),
-    ("Printers and scanners", "ms-settings:printers", g::FILE),
-    ("Accounts", "ms-settings:yourinfo", g::PERSON),
-    ("Privacy and security", "ms-settings:privacy", g::SHIELD),
-    ("Windows Security", "windowsdefender:", g::SHIELD),
-    ("Night light", "ms-settings:nightlight", g::NIGHT),
-    ("Taskbar", "ms-settings:taskbar", g::APPS),
-    ("About this PC", "ms-settings:about", g::INFO),
-];
 
 fn hit(title: &str, sub: &str, icon: IconRef, kind: &'static str, act: Act, score: i32) -> Hit {
     Hit { title: title.into(), sub: sub.into(), icon, act, kind, more: vec![], score }
@@ -94,6 +67,41 @@ pub fn file_hit(f: &smooth_platform::files::Hit) -> Hit {
     h
 }
 
+/// "change my resolution" is about the resolution.
+fn subject(q: &str) -> String {
+    const ASIDE: [&str; 15] = ["change", "set", "setting", "settings", "my", "the", "windows", "cài", "đặt", "cai", "dat", "đổi", "doi", "chỉnh", "chinh"];
+    let left: Vec<&str> = q.split_whitespace().filter(|w| !ASIDE.contains(&w.to_lowercase().as_str())).collect();
+    if left.is_empty() {
+        q.into()
+    } else {
+        left.join(" ")
+    }
+}
+fn translated(score: &impl Fn(&str) -> Option<i32>, name: &'static str) -> Option<i32> {
+    let local = tr(name);
+    let english = score(name);
+    if local == name {
+        english
+    } else {
+        english.max(score(local))
+    }
+}
+
+/// Its name, or a little below that another word for it, which has to begin like what was typed.
+fn page_score(q: &str) -> impl Fn(&Entry) -> Option<i32> {
+    let score = search::scorer(q);
+    let aliases = q.chars().nth(1).is_some();
+    let threshold = 450 * q.split_whitespace().count() as i32;
+    move |p| {
+        let name = translated(&score, p.name).map(|s| s - 45);
+        if !aliases {
+            return name;
+        }
+        let other = p.words.split(';').filter_map(&score).max();
+        name.max(other.filter(|s| *s > threshold).map(|s| s - 60))
+    }
+}
+
 /// Everything that can be answered at once. Files arrive later, from `file_hit`.
 pub fn results(st: &State, query: &str) -> Vec<Hit> {
     let q = query.trim();
@@ -114,8 +122,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     if let Some((name, url)) = search::shortcut(q) {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
+    let score = search::scorer(q);
     for a in &st.apps {
-        if let Some(s) = search::score(q, &a.name) {
+        if let Some(s) = score(&a.name) {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
             v.push(app_hit(st, &a.id, s + known));
@@ -140,18 +149,19 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         if name == "Weather" && st.weather.is_none() {
             continue;
         }
-        if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
+        if let Some(s) = translated(&score, name) {
             v.push(hit(tr(name), smooth_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30));
         }
     }
-    for (name, url, glyph) in PAGES {
-        if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
-            v.push(hit(tr(name), tr("Windows settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 45));
+    let page = page_score(&subject(q));
+    for p in PAGES {
+        if let Some(s) = page(p) {
+            v.push(hit(tr(p.name), tr("Windows settings"), IconRef::Glyph(p.icon), tr("Settings"), Act::Url(p.url.into()), s));
         }
     }
-    for w in &st.wins {
-        if q.chars().count() >= 3 {
-            if let Some(s) = search::score(q, &w.title).filter(|s| *s > 100) {
+    if q.chars().nth(2).is_some() {
+        for w in &st.wins {
+            if let Some(s) = score(&w.title).filter(|s| *s > 100) {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
                 v.push(hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70));
             }
@@ -238,12 +248,40 @@ mod tests {
                 }
             }
         }
-        let mut all: Vec<String> = PAGES.iter().map(|p| p.0.to_string()).collect();
+        let mut all: Vec<String> = PAGES.iter().map(|p| p.name.to_string()).collect();
         walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
         all.retain(|t| !t.contains("\").skip"));
         assert!(all.len() > 300);
         let missing: Vec<_> = all.iter().filter(|t| !smooth_core::i18n::known(t)).collect();
         assert!(missing.is_empty(), "{missing:?}");
+    }
+    #[test]
+    fn settings_of_windows_are_found_by_other_words() {
+        let st = state();
+        for (q, name) in [
+            ("resolution", "Display resolution"),
+            ("resol", "Display resolution"),
+            ("change resolution", "Display resolution"),
+            ("độ phân giải", "Display resolution"),
+            ("do phan giai", "Display resolution"),
+            ("refresh rate", "Refresh rate"),
+            ("tan so quet", "Refresh rate"),
+            ("dark mode", "Dark mode"),
+            ("chế độ tối", "Dark mode"),
+            ("bluetooth", "Bluetooth and devices"),
+            ("cài đặt âm thanh", "Sound"),
+            ("device manager", "Device Manager"),
+            ("mật khẩu", "Sign-in options"),
+        ] {
+            let v = results(&st, q);
+            assert_eq!(v[0].title, name, "{q}");
+            assert!(v[0].score > 60, "{q} comes after files");
+        }
+        // One letter is no reason to list them by other words.
+        assert!(!results(&st, "x").iter().any(|h| h.title == "Game Bar"));
+        for (i, p) in PAGES.iter().enumerate() {
+            assert!(PAGES[i + 1..].iter().all(|o| o.name != p.name), "{}", p.name);
+        }
     }
     #[test]
     fn the_web_is_always_an_option() {

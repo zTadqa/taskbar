@@ -11,6 +11,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -20,6 +21,21 @@ pub enum Button {
     Left,
     Right,
     Middle,
+}
+
+/// The modifiers when a key went down. An input method presses and releases them within a moment, so by the time
+/// the key is looked at they can be up again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Held {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+impl Held {
+    /// As of the message being handled.
+    fn now() -> Self {
+        Self { ctrl: held(VK_CONTROL), shift: held(VK_SHIFT), alt: held(VK_MENU) }
+    }
 }
 
 /// What happened, in the order it happened. The first number is the window, points are its pixels.
@@ -34,8 +50,10 @@ pub enum Ev {
     /// The mouse was taken away in the middle of a drag.
     Lost,
     Wheel(isize, i32, i32, i32),
-    Key(u16),
+    Key(u16, Held),
     Char(char),
+    /// What an input method makes of the keys so far, or with `true` in the end.
+    Word(String, bool),
     Active(isize, bool),
     /// The shell hook: code and window.
     Shell(u32, isize),
@@ -147,7 +165,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 WATCHED.set(0);
                 push(Ev::Leave(me));
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => push(Ev::Press(me, Button::Left, x, y)),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                end_word(me, true);
+                push(Ev::Press(me, Button::Left, x, y));
+            }
             WM_RBUTTONDOWN => push(Ev::Press(me, Button::Right, x, y)),
             WM_MBUTTONDOWN => push(Ev::Press(me, Button::Middle, x, y)),
             WM_LBUTTONUP => push(Ev::Release(me, Button::Left, x, y)),
@@ -166,17 +187,38 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return LRESULT(1);
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            // An input method has taken this key.
+            WM_KEYDOWN if w.0 as u16 == VK_PROCESSKEY.0 => {}
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                push(Ev::Key(w.0 as u16));
+                push(Ev::Key(w.0 as u16, Held::now()));
                 // Alt+F4 must reach nobody, F10 must not open a menu.
                 if m == WM_KEYDOWN {
                     return LRESULT(0);
                 }
             }
+            // The field shows the word itself. Windows would put a box of its own over it, and hand over the
+            // letters only at the end of the word: until then nothing would be found.
+            WM_IME_SETCONTEXT => return DefWindowProcW(h, m, w, LPARAM(l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize))),
+            WM_IME_STARTCOMPOSITION => {}
+            WM_IME_COMPOSITION => {
+                for (part, done) in [(GCS_RESULTSTR, true), (GCS_COMPSTR, false)] {
+                    if l.0 as u32 & part.0 != 0 {
+                        push(Ev::Word(word(h, part), done));
+                    }
+                }
+                // Cancelled.
+                if l.0 == 0 {
+                    push(Ev::Word(String::new(), false));
+                }
+            }
+            WM_IME_ENDCOMPOSITION => push(Ev::Word(String::new(), false)),
             WM_SYSCOMMAND | WM_CLOSE => return LRESULT(0),
             WM_CHAR => {
                 let u = w.0 as u16;
-                if (0xD800..0xDC00).contains(&u) {
+                let held = Held::now();
+                if held.ctrl && !held.alt {
+                    // A shortcut, not a letter.
+                } else if (0xD800..0xDC00).contains(&u) {
                     HIGH.set(u);
                 } else {
                     let pair = [HIGH.take(), u];
@@ -383,6 +425,25 @@ pub fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
 }
 
+/// The letter a key types with the layout of this thread, for one that never came as a message.
+pub fn letter(k: &smooth_platform::keys::Early) -> Option<char> {
+    if k.vk == VK_PACKET.0 {
+        return char::from_u32(k.scan);
+    }
+    if k.ctrl {
+        return None;
+    }
+    unsafe {
+        let mut state = [0u8; 256];
+        state[VK_SHIFT.0 as usize] = if k.shift { 0x80 } else { 0 };
+        state[VK_CAPITAL.0 as usize] = (GetKeyState(VK_CAPITAL.0 as i32) & 1) as u8;
+        let mut out = [0; 4];
+        // 4: leave a dead key alone that is waiting for its letter.
+        let n = ToUnicodeEx(k.vk as u32, k.scan, &state, &mut out, 4, Some(GetKeyboardLayout(0)));
+        (n == 1).then(|| char::from_u32(out[0] as u32)).flatten()
+    }
+}
+
 /// Ask for a copy of mouse input, leaving delivery to the foreground app alone.
 pub fn watch_mouse(host: isize, on: bool) -> bool {
     let (flags, target) = if on { (RIDEV_INPUTSINK, hwnd(host)) } else { (RIDEV_REMOVE, HWND::default()) };
@@ -414,9 +475,33 @@ fn mouse_down(l: LPARAM) -> bool {
 pub fn mouse_held() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
+fn word(h: HWND, part: IME_COMPOSITION_STRING) -> String {
+    unsafe {
+        let c = ImmGetContext(h);
+        if c.is_invalid() {
+            return String::new();
+        }
+        let bytes = ImmGetCompositionStringW(c, part, None, 0).max(0) as u32;
+        let mut v = vec![0u16; bytes as usize / 2];
+        let got = if v.is_empty() { 0 } else { ImmGetCompositionStringW(c, part, Some(v.as_mut_ptr().cast()), bytes).max(0) };
+        let _ = ImmReleaseContext(h, c);
+        String::from_utf16_lossy(&v[..got as usize / 2])
+    }
+}
+/// The word an input method is working on is over: as it is, or forgotten.
+pub fn end_word(h: isize, keep: bool) {
+    unsafe {
+        let c = ImmGetContext(hwnd(h));
+        if !c.is_invalid() {
+            if ImmGetCompositionStringW(c, GCS_COMPSTR, None, 0) > 0 {
+                let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, if keep { CPS_COMPLETE } else { CPS_CANCEL }, 0);
+            }
+            let _ = ImmReleaseContext(hwnd(h), c);
+        }
+    }
+}
 /// Tell the input method where the caret is, so its window opens next to it.
 pub fn caret(h: isize, x: i32, y: i32, height: i32) {
-    use windows::Win32::UI::Input::Ime::*;
     unsafe {
         let c = ImmGetContext(hwnd(h));
         if !c.is_invalid() {

@@ -3,6 +3,7 @@
 use crate::Post;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
@@ -49,6 +50,52 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
 
+/// A key pressed after the one that opens a panel, before that panel had the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Early {
+    pub vk: u16,
+    /// For letters an input method sends as such, the letter.
+    pub scan: u32,
+    pub ctrl: bool,
+    pub shift: bool,
+}
+/// Until when keys are kept for the panel, in milliseconds since the start of Windows, and those that were.
+static EARLY: Mutex<(u64, Vec<Early>)> = Mutex::new((0, Vec::new()));
+/// A shell that takes longer than this is stuck, and typing must go on.
+const PATIENCE: u64 = 1500;
+
+fn early() -> std::sync::MutexGuard<'static, (u64, Vec<Early>)> {
+    EARLY.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// The panel has the keyboard, or will not get it: what was typed in the meantime. Whatever is pressed after this goes
+/// to the window in front, so the order is kept.
+pub fn caught_up() -> Vec<Early> {
+    let mut e = early();
+    e.0 = 0;
+    std::mem::take(&mut e.1)
+}
+/// Is there still time to wait for the keyboard?
+pub fn catching() -> bool {
+    early().0 > unsafe { GetTickCount64() }
+}
+/// Nothing opened, so these belong to the window in front after all.
+pub fn pass_on(keys: &[Early]) {
+    let mut v = vec![];
+    for k in keys {
+        let with: Vec<VIRTUAL_KEY> = [(k.ctrl, VK_CONTROL), (k.shift, VK_SHIFT)].iter().filter(|m| m.0).map(|m| m.1).collect();
+        v.extend(with.iter().map(|m| press(*m, false)));
+        for up in [false, true] {
+            v.push(if k.vk == VK_PACKET.0 { letter(k.scan as u16, up) } else { press(VIRTUAL_KEY(k.vk), up) });
+        }
+        v.extend(with.iter().rev().map(|m| press(*m, true)));
+    }
+    if !v.is_empty() {
+        unsafe {
+            SendInput(&v, size_of::<INPUT>() as i32);
+        }
+    }
+}
+
 /// Seconds since keys for a screenshot were pressed: Print Screen or Win+Shift+S.
 pub fn since_snip() -> Option<u64> {
     let t = SNIP.load(Relaxed);
@@ -84,6 +131,8 @@ struct Verdict {
     mask: bool,
     /// Press Win and this key for Windows, which has seen neither.
     replay: bool,
+    /// Keep it for the panel that is opening.
+    early: bool,
     key: Option<Key>,
 }
 struct On {
@@ -94,6 +143,8 @@ struct On {
     clips: bool,
     clean: bool,
     switching: bool,
+    /// A panel is opening and has no keyboard yet.
+    opening: bool,
 }
 
 /// The modifiers as Windows sees them.
@@ -142,6 +193,11 @@ impl Machine {
         let i = vk as usize & 255;
         let was = std::mem::replace(&mut self.down[i], down);
         let mut out = self.decide(vk, down, was, on);
+        let modifier = matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN | VK_LMENU | VK_RMENU | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_SHIFT | VK_LCONTROL | VK_RCONTROL | VK_CONTROL);
+        // What was held before only repeats, and its release goes where its press went.
+        if on.opening && down && !modifier && out == Verdict::default() && !self.win && !self.alt && (!was || self.eaten[i]) {
+            (out.swallow, out.early) = (true, true);
+        }
         if out.replay {
             // From here on Windows knows about both, so it has to see them released as well.
             self.eaten[i] = false;
@@ -175,6 +231,9 @@ impl Machine {
                     }
                     if std::mem::take(&mut self.held_back) {
                         out.key = (!self.used && !self.kept).then_some(Key::Win);
+                        // Vietnamese input methods listen to the keys as we do. This one was kept from them, so they would go on
+                        // with the word begun in the other window: "a" there and "settings" here became "áettings".
+                        out.mask = out.key.is_some();
                         return out;
                     }
                     if !self.used && (on.win || self.kept) {
@@ -220,16 +279,16 @@ impl Machine {
                 _ => None,
             };
             if let Some(k) = k {
-                return Verdict { swallow: true, mask: false, replay: false, key: (down && !(was && k == Key::Mute)).then_some(k) };
+                return Verdict { swallow: true, mask: false, replay: false, early: false, key: (down && !(was && k == Key::Mute)).then_some(k) };
             }
         }
         if v == VK_TAB && self.alt && !self.win && on.alt_tab {
             self.alt_kept = true;
-            return Verdict { swallow: true, mask: false, replay: false, key: down.then_some(Key::Switch(self.shift)) };
+            return Verdict { swallow: true, mask: false, replay: false, early: false, key: down.then_some(Key::Switch(self.shift)) };
         }
         if on.switching && self.alt {
             self.alt_kept = true;
-            return Verdict { swallow: true, mask: false, replay: false, key: down.then_some(Key::SwitchKey(vk)) };
+            return Verdict { swallow: true, mask: false, replay: false, early: false, key: down.then_some(Key::SwitchKey(vk)) };
         }
         // Win can come up before Tab. Its repeats must not navigate the newly focused panel.
         if v == VK_TAB && was && self.eaten[VK_TAB.0 as usize] {
@@ -250,7 +309,8 @@ impl Machine {
                 };
                 if let Some(k) = k {
                     self.kept = true;
-                    return Verdict { swallow: true, mask: false, replay: false, key: (down && !was).then_some(k) };
+                    let fresh = down && !was;
+                    return Verdict { swallow: true, mask: fresh && matches!(k, Key::Search | Key::Clips), replay: false, early: false, key: fresh.then_some(k) };
                 }
             }
             // What was held before Win only repeats: that is somebody walking in a game.
@@ -284,6 +344,29 @@ fn mask_key() {
 fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, dwExtraInfo: OURS, ..Default::default() } } }
 }
+
+/// Only release modifiers we pressed. In particular Ctrl+Enter can still be held.
+pub(crate) fn desktop(direction: i32) -> bool {
+    let key = match direction.cmp(&0) {
+        std::cmp::Ordering::Less => VK_LEFT,
+        std::cmp::Ordering::Greater => VK_RIGHT,
+        _ => VK_D,
+    };
+    let mut inputs = Vec::with_capacity(6);
+    let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) >= 0 };
+    if ctrl {
+        inputs.push(press(VK_CONTROL, false));
+    }
+    inputs.extend([press(VK_LWIN, false), press(key, false), press(key, true), press(VK_LWIN, true)]);
+    if ctrl {
+        inputs.push(press(VK_CONTROL, true));
+    }
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
+}
+fn letter(c: u16, up: bool) -> INPUT {
+    let flags = if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE };
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wScan: c, dwFlags: flags, dwExtraInfo: OURS, ..Default::default() } } }
+}
 /// The physical release has to match the side we send.
 fn replay(win: VIRTUAL_KEY, vk: u16) -> u32 {
     unsafe { SendInput(&[press(win, false), press(VIRTUAL_KEY(vk), false)], size_of::<INPUT>() as i32) }
@@ -313,6 +396,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     clips: CLIPS.load(Relaxed),
                     clean: CLEAN.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
+                    opening: catching(),
                 };
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
@@ -321,7 +405,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     if v == VK_SNAPSHOT || down && v == VK_S && h.shift && (m.held_back || h.win) {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
-                    let alt = h.alt;
+                    let (alt, ctrl, shift) = (h.alt, h.ctrl, h.shift);
                     m.agree(v.0, h);
                     if on.switching && !m.alt && !alt {
                         // Alt was released where we could not see it.
@@ -331,7 +415,13 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         }
                     }
                     let v = m.step(k.vkCode as u16, down, &on);
+                    if v.early {
+                        early().1.push(Early { vk: k.vkCode as u16, scan: k.scanCode, ctrl, shift });
+                    }
                     if let (Some(key), Some(p)) = (v.key, post.as_ref()) {
+                        if matches!(key, Key::Win | Key::Search | Key::Clips | Key::WinTab) {
+                            early().0 = GetTickCount64() + PATIENCE;
+                        }
                         // Before the shell gets to it, so the next key already goes to the switcher.
                         if matches!(key, Key::Switch(_)) {
                             SWITCHING.store(true, Relaxed);
@@ -497,7 +587,7 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win: true, win_tab: true, alt_tab: true, volume: true, clips: true, clean: true, switching: false };
+    const ALL: On = On { win: true, win_tab: true, alt_tab: true, volume: true, clips: true, clean: true, switching: false, opening: false };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on)).collect()
     }
@@ -520,6 +610,23 @@ mod tests {
         assert!(v.iter().all(|v| v.swallow && !v.replay));
     }
     #[test]
+    fn what_is_typed_while_a_panel_opens_waits_for_it() {
+        let open = On { opening: true, ..ALL };
+        let mut m = Machine::default();
+        // W was held before and is let go now: the game that got its press gets the release too.
+        run(&mut m, &ALL, &[(0x57, true), (LWIN, true), (LWIN, false)]);
+        let v = run(&mut m, &open, &[(0x57, true), (0x57, false), (0x4D, true), (0x4D, false), (VK_PACKET.0, true), (VK_PACKET.0, false), (VK_LSHIFT.0, true)]);
+        assert_eq!(v.iter().map(|v| v.early).collect::<Vec<_>>(), [false, false, true, false, true, false, false]);
+        assert_eq!(v.iter().map(|v| v.swallow).collect::<Vec<_>>(), [false, false, true, true, true, true, false]);
+        // A key that goes down before the panel is there and up after.
+        m.step(VK_LSHIFT.0, false, &open);
+        assert!(m.step(0x4F, true, &open).early);
+        assert!(m.step(0x4F, false, &ALL).swallow);
+        // Shortcuts are none of its business.
+        let v = run(&mut m, &open, &[(LWIN, true), (0x45, true), (0x45, false), (LWIN, false), (ALT, true), (VK_F4.0, true)]);
+        assert!(v.iter().all(|v| !v.early) && v[1].replay);
+    }
+    #[test]
     fn ctrl_f1_once_per_press() {
         let keys = [(VK_RCONTROL.0, true), (VK_F1.0, true), (VK_F1.0, true), (VK_RCONTROL.0, false), (VK_F1.0, false)];
         let v = run(&mut Machine::default(), &ALL, &keys);
@@ -530,7 +637,8 @@ mod tests {
     #[test]
     fn win_alone_opens_start_and_hides_it_from_windows() {
         let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (LWIN, true), (LWIN, false)]);
-        assert_eq!(v[2], Verdict { swallow: true, mask: false, replay: false, key: Some(Key::Win) });
+        // The mask ends the word an input method is working on.
+        assert_eq!(v[2], Verdict { swallow: true, mask: true, replay: false, early: false, key: Some(Key::Win) });
         assert!(v.iter().all(|v| v.swallow));
     }
     #[test]
@@ -551,7 +659,7 @@ mod tests {
         // Walking, then Win on its own.
         let v = run(&mut m, &on, &[(W, true), (LWIN, true), (LWIN, true), (W, true), (LWIN, false), (W, false)]);
         assert!(v[1].swallow && v[2].swallow && v[4].swallow);
-        assert_eq!((v[4].key, v[4].mask), (Some(Key::Win), false));
+        assert_eq!((v[4].key, v[4].mask), (Some(Key::Win), true));
         assert!([0, 3, 5].iter().all(|i| v[*i] == Verdict::default()));
         // Win+E goes to Windows after all, with both releases.
         let v = run(&mut m, &on, &[(LWIN, true), (0x45, true), (0x45, false), (LWIN, false)]);
@@ -569,7 +677,7 @@ mod tests {
     #[test]
     fn numbered_apps() {
         let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (0x33, true), (0x33, true), (0x33, false), (LWIN, false)]);
-        assert_eq!(v[1], Verdict { swallow: true, mask: false, replay: false, key: Some(Key::App(2, false)) });
+        assert_eq!(v[1], Verdict { swallow: true, mask: false, replay: false, early: false, key: Some(Key::App(2, false)) });
         assert_eq!(v[2], Verdict { swallow: true, ..Default::default() }, "holding the key does not repeat");
         assert_eq!(v[4], Verdict { swallow: true, ..Default::default() }, "start must not open afterwards");
     }
@@ -580,9 +688,9 @@ mod tests {
         // With and without the Windows key itself; neither opens the Start menu of Windows afterwards.
         for on in [ALL, On { win: false, ..ALL }] {
             let v = run(&mut Machine::default(), &on, &press);
-            assert_eq!(v[1], Verdict { swallow: true, mask: false, replay: false, key: Some(Key::Clips) });
+            assert_eq!(v[1], Verdict { swallow: true, mask: true, replay: false, early: false, key: Some(Key::Clips) });
             assert_eq!((v[2].key, v[2].swallow, v[3].swallow), (None, true, true));
-            assert_eq!(v[4], Verdict { swallow: on.win, mask: !on.win, replay: false, key: None });
+            assert_eq!(v[4], Verdict { swallow: on.win, mask: !on.win, replay: false, early: false, key: None });
         }
         // Otherwise the list of Windows opens, and Win+Shift+V is somebody else's.
         for (on, keys) in [(On { clips: false, ..ALL }, &press[..]), (ALL, &[(LWIN, true), (VK_LSHIFT.0, true), (V, true), (V, false)])] {
@@ -615,7 +723,7 @@ mod tests {
                     assert_eq!(m.step(TAB, true, &on), Verdict::default());
                     assert_eq!(m.step(TAB, false, &on), Verdict::default());
                     let v = run(&mut m, &on, &[(win, true), (win, false)]);
-                    assert_eq!((v[0].swallow, v[1].swallow, v[1].key, v[1].mask), (on.win, on.win, on.win.then_some(Key::Win), false));
+                    assert_eq!((v[0].swallow, v[1].swallow, v[1].key, v[1].mask), (on.win, on.win, on.win.then_some(Key::Win), on.win));
                 }
             }
         }
@@ -669,8 +777,8 @@ mod tests {
         assert_eq!(v[1].key, Some(Key::Switch(false)));
         let on = On { switching: true, ..ALL };
         let v = run(&mut m, &on, &[(TAB, false), (0x31, true), (ALT, false)]);
-        assert_eq!(v[1], Verdict { swallow: true, mask: false, replay: false, key: Some(Key::SwitchKey(0x31)) });
-        assert_eq!(v[2], Verdict { swallow: false, mask: true, replay: false, key: Some(Key::SwitchDone) });
+        assert_eq!(v[1], Verdict { swallow: true, mask: false, replay: false, early: false, key: Some(Key::SwitchKey(0x31)) });
+        assert_eq!(v[2], Verdict { swallow: false, mask: true, replay: false, early: false, key: Some(Key::SwitchDone) });
     }
     #[test]
     fn releases_follow_their_presses() {
@@ -743,7 +851,7 @@ mod tests {
     }
     #[test]
     fn everything_off_changes_nothing() {
-        let off = On { win: false, win_tab: false, alt_tab: false, volume: false, clips: false, clean: false, switching: false };
+        let off = On { win: false, win_tab: false, alt_tab: false, volume: false, clips: false, clean: false, switching: false, opening: false };
         let v = run(&mut Machine::default(), &off, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
     }

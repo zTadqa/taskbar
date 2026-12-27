@@ -32,6 +32,7 @@ pub fn watch(pid: u32) {
         let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             if !running() {
                 smooth_platform::tidy::recover();
+                smooth_platform::banners::restore();
             }
             return taskbar::restore();
         };
@@ -48,6 +49,7 @@ pub fn watch(pid: u32) {
     if !running() {
         taskbar::restore();
         smooth_platform::tidy::recover();
+        smooth_platform::banners::restore();
     }
     let second = Duration::from_secs(1);
     std::thread::sleep(second * 2);

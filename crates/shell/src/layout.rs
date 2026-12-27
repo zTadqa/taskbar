@@ -14,6 +14,7 @@ pub const MARGIN: f32 = 8.0;
 pub const CORNER: f32 = 12.0;
 /// The strip kept free for the bar.
 pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
+const AIR: f32 = 16.0;
 
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
@@ -110,6 +111,19 @@ pub fn corner(edge: Edge, w: f32, sizes: impl Iterator<Item = (f32, f32)>) -> Ve
     };
     sizes.map(place).collect()
 }
+/// Where the switcher may stand: as far from the bar as from the opposite edge. Also while the bar is hidden,
+/// because it can come back with the switcher open.
+pub fn beside_the_bar(st: &State, ctx: Ctx) -> Rect {
+    let top = if st.cfg.bar.edge == Edge::Top { STRIP } else { 0.0 };
+    rect(0.0, top + AIR, ctx.w, (ctx.h - STRIP - 2.0 * AIR).max(1.0))
+}
+pub fn switcher(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
+    if st.switch_mode == crate::state::SwitchMode::WinTab {
+        return crate::views::fold::layout(st, ctx, false).sheet;
+    }
+    let a = beside_the_bar(st, ctx);
+    rect(((ctx.w - s.0) / 2.0).round(), (a.y + (a.h - s.1) / 2.0).round(), s.0, s.1)
+}
 pub fn middle(ctx: Ctx, s: (f32, f32)) -> Rect {
     rect(((ctx.w - s.0) / 2.0).round(), ((ctx.h - s.1) / 2.0 - 12.0).max(MARGIN).round(), s.0, s.1)
 }
@@ -121,6 +135,51 @@ mod tests {
     fn screen(w: f32, h: f32) -> (Ctx, State) {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
         (Ctx { apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
+    }
+    #[test]
+    fn every_fold_clears_either_edge_even_with_a_leaf_open_under_the_pointer() {
+        for (w, h) in [(800., 480.), (1280., 720.), (1536., 960.), (1920., 1080.), (3440., 1440.)] {
+            let (ctx, mut st) = screen(w, h);
+            st.switch_mode = crate::state::SwitchMode::WinTab;
+            for edge in [Edge::Top, Edge::Bottom] {
+                st.cfg.bar.edge = edge;
+                let stage = beside_the_bar(&st, ctx);
+                for n in [1, 2, 4, 9] {
+                    st.desktops.list.resize_with(n, Default::default);
+                    for i in 0..n {
+                        st.desktops.shown = i;
+                        for hover in (0..n).map(Some).chain([None]) {
+                            st.desktops.hover = hover;
+                            let f = crate::views::fold::layout(&st, ctx, false);
+                            let r = switcher(&st, ctx, crate::views::switcher::size(&st, ctx));
+                            assert_eq!(r, f.sheet);
+                            for b in f.leaves.iter().map(|l| l.bounds(stage)).chain([r, f.add]) {
+                                assert!(b.y >= stage.y && b.bottom() <= stage.bottom(), "{edge:?} {stage:?} {b:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn the_switcher_never_meets_the_bar() {
+        for edge in [Edge::Bottom, Edge::Top] {
+            for (w, h) in [(1536.0, 960.0), (1920.0, 1080.0), (3440.0, 1440.0), (1280.0, 720.0), (1024.0, 600.0), (800.0, 480.0)] {
+                for filter in ["", "a"] {
+                    for n in 1..=24 {
+                        let (ctx, mut st) = screen(w, h);
+                        st.cfg.bar.edge = edge;
+                        st.drafts.insert(crate::state::Field::Filter, smooth_core::edit::TextBox { text: filter.into(), ..Default::default() });
+                        st.switch = (1..=n).collect();
+                        let s = crate::views::switcher::size(&st, ctx);
+                        let r = switcher(&st, ctx, s);
+                        let (top, bottom) = if edge == Edge::Top { (STRIP, h) } else { (0.0, h - STRIP) };
+                        assert!(r.y >= top + AIR - 1.0 && r.bottom() <= bottom - AIR + 1.0, "{n} windows, {edge:?}, {w}x{h}: {r:?}");
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn cards_stand_clear_of_the_bar_and_of_each_other() {

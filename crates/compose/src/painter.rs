@@ -504,6 +504,11 @@ impl<'a> Painter<'a> {
         let to = r(self.snap(a.center(b.w as f32 * k, b.h as f32 * k)));
         unsafe { self.dc.DrawBitmap(&img, Some(&to), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
     }
+    /// A still of a painted visual, with the same perspective as the compositor.
+    pub fn projected(&self, b: &Bitmap, area: Rect, matrix: windows_numerics::Matrix4x4) {
+        let Some(img) = self.upload(b) else { return };
+        unsafe { self.dc.DrawBitmap(&img, Some(&r(area)), 1., D2D1_INTERPOLATION_MODE_LINEAR, None, Some(&matrix)) }
+    }
     /// A small picture that must not go soft: a bigger one is shrunk to fit, a smaller one is shown
     /// in its own pixels, or in whole multiples of them, never stretched.
     pub fn image_sharp(&self, b: &Bitmap, a: Rect) {

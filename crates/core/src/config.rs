@@ -294,6 +294,8 @@ pub struct Alerts {
     pub do_not_disturb: bool,
     /// Where new ones appear.
     pub place: NotePlace,
+    /// Windows shows no banner next to ours.
+    pub only_ours: bool,
     pub codes: bool,
     pub seconds: u32,
     pub agents: Agents,
@@ -450,7 +452,7 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { do_not_disturb: false, place: NotePlace::Corner, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![], discord: Discord::default() }
+        Self { do_not_disturb: false, place: NotePlace::Corner, only_ours: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![], discord: Discord::default() }
     }
 }
 impl Alerts {

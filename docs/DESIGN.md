@@ -38,8 +38,8 @@ resized. With *Floating panels* enabled, the same pair draws the panel separatel
 Neither window ever takes part in Alt+Tab, Win+Tab or “show desktop”.
 
 Above the painted content come live window pictures from the window manager (`compose/thumbs.rs`). The switcher and the
-previews above the bar crop off the invisible resize edges and the visible border before fitting the picture. Only a minimised
-window has a painted card. Under a live picture its edges would show through the rounded corners and as the picture moves.
+previews above the bar crop off the invisible resize edges and visible border when fitting a picture into a tile. Names,
+buttons and the pointer light have to fit outside the picture. Painting over it would have no effect.
 
 ## Glass
 
@@ -203,10 +203,62 @@ switcher of Windows opens then. It is an ordinary window in front, so we notice,
 `platform/keys.rs`, `App::replace_switcher`). If that fails three times, Windows keeps its own. A swipe on the touchpad opens the same window
 without Alt, and is left alone.
 
-Win+Tab and Win+Shift+Tab open the same switcher immediately, with the same windows on the current desktop.
-The switcher has no rim. The chosen window grows with its bold title, without a plate behind either, and the other pictures pale.
-The input window takes the keyboard until a window is chosen or the panel is dismissed. Only Alt+Tab uses the hook
-to navigate, checks for a missed release of Alt and switches on release. `SwitchMode` tells the two apart.
+Alt+Tab stays on the current desktop. Activation history supplies the order, with front-to-back order for windows
+Smooth has yet to see in use. The first two share a taller row. The number of rows below depends on the room left
+after the names and the filter have taken their share (`core/tiles.rs`). Only Alt+Tab listens for the release of Alt.
+
+Win+Tab opens on the screen with the pointer. The desktop draws back into a sheet of blurred wallpaper. With up
+to five windows the previous one gets the large place in the middle. More windows and search results go in rows.
+The rest of the desktops fold out beside the sheet. Each hinge starts where the last one ends, alternately
+25 and 40 degrees from the front, seen from 2400 units away (`core/fold.rs`). Pointing opens a fold a little.
+The sheet, its neighbours and the plus button all fit beside the bar, even when the bar is hidden.
+
+Clicking a neighbour, Ctrl+Left or Right and Page Up or Down turn the page. The windows rise in order over
+200 ms, starting 18 ms apart. Typing matches the start of each word across desktops. A fold shows the number
+of matches or goes dim. If the open sheet has none, Enter takes you to the first desktop that does.
+
+A worker reads Explorer's desktop IDs and ignores names and pictures left behind by deleted desktops. It keeps
+a sharp and a blurred copy of each wallpaper until the file changes. Only Win+Tab asks for windows the shell
+has hidden on other desktops. `IVirtualDesktopManager::GetWindowDesktopId` tells us where each belongs.
+The ordinary window list, the bar and Alt+Tab never see them.
+
+Browsing leaves Windows where it was. Enter brings the chosen window forward. The button and Ctrl+Enter use
+Ctrl+Win+Left or Right, one step at a time. The plus button uses Ctrl+Win+D. Our hook passes those keys on.
+For a change of desktop Smooth keeps the view up until Explorer confirms the new ID. If the change fails,
+the wait ends after 2.2 seconds and the chooser takes the keyboard back. Esc or Win+Tab cancels.
+
+Both switchers take the colour of a tile from the app icon. The chosen window grows into the gap. Its close
+button takes the place of its number. That button, a middle click or Delete closes the window. Arrows use the
+centres of the final tiles, even before the first paint. Tab cycles through the list.
+
+The first frame of Win+Tab uses whole windows at their physical coordinates, clipped to their visible frames.
+A live picture of the desktop underneath hides the real windows while their pictures are away. They fly straight
+to their tiles in 240 ms. The wallpaper and folded sides are painted separately (`shell/rack.rs`). Live pictures
+belong only to the open sheet because nothing painted can cover them.
+
+In `compose/thumbs/stack.rs` each picture moves and scales inside a changing clip. Minimized windows show
+the last picture DWM kept (`Shape::of`). A missing picture leaves the caption in place and the others keep moving.
+The lower corners are square where a picture meets its caption. At rest one commit exchanges the moving pictures
+for smaller copies. A reversal samples the position and speed of the curves in `motion/lift.rs`. Choosing puts the
+window in front on the way back. Dismissing keeps the original order. Only the end of a movement and a slow
+handoff need a timer. With reduced motion the view fades in and out. The setting `look.animate = true` keeps
+full movement even when Windows has animations turned off.
+
+What is typed between the key that opens a panel and the moment the panel has the keyboard would go to the window in front. The hook keeps
+those keys (`Early`), and the shell gives them to the panel, in order, once it has the keyboard (`App::catch_up`). If nothing opened they are
+pressed again for the window they were meant for.
+
+## Input methods
+
+There are two kinds, and both are used for Vietnamese.
+
+- UniKey, EVKey and OpenKey have a keyboard hook, as we do. They take a letter back with Backspace, or with Shift+Left, and send another one. All of
+  that can arrive in one go, so the modifiers are read when a message arrives (`Held`) and not when it is dealt with. They notice a new word by the
+  keys. Win is kept from them, so after it a key that means nothing is pressed (`mask_key`), or they would go on with the word begun elsewhere.
+- The keyboards of Windows itself keep a word to themselves until it is over, and let the window show it. The input window does so
+  (`WM_IME_COMPOSITION`, `Ev::Word`): the word is in the field while it is written, as `TextBox::loose`, and is searched for with every key.
+
+Either may take letters of an English name for marks: "word" becomes "ửod". Search knows what Telex and VNI do (`retyped_score`).
 
 ## Handing on the keyboard
 
@@ -315,6 +367,10 @@ understand is the same as none.
 New notifications are cards in the upper right corner of the main screen, three at most (`Overlay::corner`), unless the settings put them in the pill.
 They wait while the pointer is on one, and are not shown over anything full-screen.
 
+So that nothing is told twice, `platform/banners.rs` sets `ShowBanner` to 0 for each sender Windows lists. Nothing else: the other switches there
+would keep the notification from arriving at all. What was there before goes to `banners.json` first and is given back at the end, by the guard after a
+crash. Alarms and headphones that want to connect keep their banner, because our cards have no buttons.
+
 Windows gives other programs the words of a notification but not its picture. That is in the original text, which Windows keeps in
 `wpndatabase.db`; it is opened read-only, with the SQLite that comes with Windows, and only when there is a new notification. If that ever stops working, the icon of the app
 is shown instead.
@@ -376,7 +432,7 @@ Every file is written next to the old one and then swapped in, so a power cut le
 
 - `smooth --try` starts beside the taskbar and takes no keys.
 - `smooth --render <view> out.png [light] [pl] [scale=1.5] [wall=picture.jpg]` paints one view with made-up data and no window: `bar`, `memory`, `memory-clean`, `memory-deep`, `home`,
-  `month`, `notes`, `start`, `search`, `clips`, `clips-pictures`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `button`, `button-ready`, `button-up`, `toast`, `toasts`, `settings-look`, `widget-ai`, `pill-timer`, `update`, `updating`…
+  `month`, `notes`, `start`, `search`, `clips`, `clips-pictures`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `wintab-1`, `wintab-2`, `wintab-4`, `button`, `button-ready`, `button-up`, `toast`, `toasts`, `settings-look`, `widget-ai`, `pill-timer`, `update`, `updating`…
 - `smooth --render icons out.png scale=1.25` shows each glyph at rest, 30%, 60% and rest again, from the same keys.
 - `smooth --render bench [cores=1] [busy=2]` times the interface thread in hidden windows. `pump1` and `pump50`
   give the first and median time handing work to Windows. `sumDraw` counts paints across all tries. The compositor's
@@ -393,4 +449,4 @@ Every file is written next to the old one and then swapped in, so a power cut le
 
 - An assistant to chat with: not before 1.0. It needs keys, a renderer for answers, and a good reason to be in a shell.
 - Updates that install themselves: a shell should not restart in the middle of something.
-- Managing virtual desktops stays with Windows. Turn off Win+Tab in Settings → Shortcuts for Task View.
+- Moving another program’s windows between desktops stays with Windows. Turn off Win+Tab in Settings → Shortcuts for Task View.

@@ -5,9 +5,11 @@
 pub mod agents;
 pub mod apps;
 pub mod audio;
+pub mod banners;
 pub mod clean;
 pub mod clean_task;
 pub mod clipboard;
+pub mod desktops;
 pub mod discord;
 pub mod files;
 pub mod image;

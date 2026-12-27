@@ -153,7 +153,7 @@ fn compare_live() -> Result<()> {
             let x = |v: f32| (tile.cx() + (v - tile.cx()) * g).round();
             let y = |v: f32| (tile.cy() + (v - tile.cy()) * g).round();
             let shown = rect(x(at.x), y(at.y), x(at.right()) - x(at.x), y(at.bottom()) - y(at.y));
-            let (q, k, part) = picture(SIZE { cx: sw, cy: sh }, RECT::default(), RECT::default(), border, at);
+            let (q, k, part) = picture(SIZE { cx: sw, cy: sh }, RECT::default(), RECT::default(), border, 0.0, at);
             let mut pics = vec![];
             let t = thumbs.tree().unwrap();
             let modes = ["old", "linear", "border", "snap", "halves"];
@@ -177,7 +177,7 @@ fn compare_live() -> Result<()> {
                         clip = clip.scale(0.5);
                     }
                 }
-                let (page, (stage, by)) = place(t, &v.cast()?, q, k, clip, radius)?;
+                let (page, (stage, by)) = place(t, &v.cast()?, q, k, clip, (radius, radius))?;
                 if mode == "linear" {
                     page.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
                 }
@@ -195,12 +195,12 @@ fn compare_live() -> Result<()> {
             }
             thumbs.raise(up.then_some((tile, g)), None);
             let since = Instant::now();
-            thumbs.show(&[(src_win.0 as isize, at)], 17.5);
+            thumbs.show(&[(src_win.0 as isize, at)], (17.5, 17.5));
             let took = since.elapsed();
             assert!(thumbs.shown[0].page.is_some());
             pics.push(("new", capture(thumbs.tree().unwrap(), win, shown)?));
             let id = thumbs.shown[0].id;
-            thumbs.show(&[(src_win.0 as isize, at.offset(4., 3.))], 17.5);
+            thumbs.show(&[(src_win.0 as isize, at.offset(4., 3.))], (17.5, 17.5));
             assert_eq!(thumbs.shown[0].id, id);
             if !up {
                 let moved = capture(thumbs.tree().unwrap(), win, at.offset(4., 3.))?;
@@ -209,14 +209,14 @@ fn compare_live() -> Result<()> {
             thumbs.clear();
             if up {
                 thumbs.raise(None, None);
-                thumbs.show(&[(src_win.0 as isize, shown)], 17.5 * g);
+                thumbs.show(&[(src_win.0 as isize, shown)], (17.5 * g, 17.5 * g));
                 pics.push(("grown", capture(thumbs.tree().unwrap(), win, shown)?));
                 thumbs.clear();
             }
             rows.push((shown, part, pics, took));
         }
         let at = rect(34., 36., 380., 238.);
-        thumbs.show(&[(src_win.0 as isize, at)], 17.5);
+        thumbs.show(&[(src_win.0 as isize, at)], (17.5, 17.5));
         let t = thumbs.tree().unwrap();
         let before = capture(t, win, at)?;
         let dc = GetDC(Some(src_win));
@@ -240,7 +240,7 @@ fn compare_live() -> Result<()> {
             ReleaseDC(Some(src.0), dc);
             let _ = GdiFlush();
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            thumbs.show(&[(src.0 .0 as isize, at)], 17.5);
+            thumbs.show(&[(src.0 .0 as isize, at)], (17.5, 17.5));
             let pic = capture(thumbs.tree().unwrap(), win, at)?;
             println!("{w}x{h}, {} dpi to {} dpi", GetDpiForWindow(src.0), GetDpiForWindow(win));
             for i in [190, 237 * 380 + 190, 119 * 380, 120 * 380 - 1] {

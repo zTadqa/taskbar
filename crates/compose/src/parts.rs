@@ -71,6 +71,14 @@ impl Frame {
             self.shape.SetFillBrush(&b)
         }
     }
+    /// Light only the stroke. Moving its centre changes one compositor property,
+    /// without touching the surface underneath.
+    pub fn highlight(&self, gfx: &Gfx) -> Result<CompositionRadialGradientBrush> {
+        let light = crate::play::light(&gfx.compositor, Color::WHITE.alpha(0.94))?;
+        light.SetMappingMode(CompositionMappingMode::Absolute)?;
+        self.shape.SetStrokeBrush(&light)?;
+        Ok(light)
+    }
     /// A level grows on the same geometry as its shadow.
     pub fn meter(&self, plate: Plate, scale: f32) -> Result<()> {
         self.visual.Shapes()?.Clear()?;

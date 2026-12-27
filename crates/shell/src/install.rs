@@ -178,6 +178,7 @@ pub fn uninstall() -> Done {
         }
     }
     taskbar::restore();
+    smooth_platform::banners::restore();
     let _ = claude_undo();
     set_autostart(false)?;
     let _ = std::fs::remove_file(shortcut());

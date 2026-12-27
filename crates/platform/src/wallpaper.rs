@@ -1,9 +1,12 @@
 //! The desktop picture: which it is, what it looks like, and changing it.
 use crate::image::{self, Pixels};
 use crate::util::take;
+use crate::Post;
 use windows::core::*;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{RECT, WAIT_OBJECT_0};
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Registry::{RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::*;
 
 fn desktop() -> Result<IDesktopWallpaper> {
@@ -11,6 +14,7 @@ fn desktop() -> Result<IDesktopWallpaper> {
 }
 
 /// The picture shown at a point of the desktop, or a plain colour if there is none.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Picture {
     File(String),
     Colour(u8, u8, u8),
@@ -53,13 +57,17 @@ pub fn current(x: i32, y: i32) -> Picture {
 
 /// The desktop at `w`×`h`, cropped the way Windows fills the screen.
 pub fn pixels(p: &Picture, w: u32, h: u32) -> Pixels {
-    let plain = |r: u8, g: u8, b: u8| Pixels { w, h, bgra: [b, g, r, 255].repeat((w * h) as usize) };
-    match p {
-        Picture::Colour(r, g, b) => plain(*r, *g, *b),
-        Picture::File(f) => match image::load(f, w.max(h) * 2) {
-            Ok(i) => crop(&i, w, h),
-            Err(_) => plain(20, 22, 30),
-        },
+    reductions(p, false)(w, h)
+}
+
+pub fn reductions(p: &Picture, reuse: bool) -> impl Fn(u32, u32) -> Pixels {
+    let (source, [r, g, b]) = match p {
+        Picture::Colour(r, g, b) => (None, [*r, *g, *b]),
+        Picture::File(f) => (image::file(f, reuse).ok(), [20, 22, 30]),
+    };
+    move |w, h| match source.as_ref().and_then(|load| load(w.max(h) * 2).ok()) {
+        Some(i) => crop(&i, w, h),
+        None => Pixels { w, h, bgra: [b, g, r, 255].repeat((w * h) as usize) },
     }
 }
 fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
@@ -90,6 +98,23 @@ fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
 }
 
 #[test]
+fn a_shared_frame_keeps_each_crops_pixels() {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+    let path = std::env::temp_dir().join(format!("smooth-wall-{}.png", std::process::id()));
+    let bgra = (0..801 * 451).flat_map(|i| [i as u8, (i / 4) as u8, (i / 801) as u8, 255]).collect();
+    image::save_png(&path, &Pixels { w: 801, h: 451, bgra }).unwrap();
+    let picture = Picture::File(path.to_string_lossy().into_owned());
+    {
+        let render = reductions(&picture, true);
+        for (w, h) in [(320, 180), (240, 135), (150, 240)] {
+            assert_eq!(render(w, h), pixels(&picture, w, h));
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+    unsafe { CoUninitialize() };
+}
+
+#[test]
 fn the_slit_keeps_both_halves_of_a_stripe() {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
     let p = Pixels { w: 640, h: 360, bgra: [0, 0, 0, 255, 255, 255, 255, 255].repeat(320 * 360) };
@@ -100,6 +125,21 @@ fn the_slit_keeps_both_halves_of_a_stripe() {
 
 pub fn set(path: &str) -> bool {
     unsafe { desktop().and_then(|d| d.SetWallpaper(PCWSTR::null(), &HSTRING::from(path))).is_ok() }
+}
+
+/// Reports every change; sleeps in between. Windows sends no message when Settings or File Explorer sets a picture, but
+/// it always writes down which one. Several values are written each time.
+pub fn watch(post: Post<()>) {
+    crate::util::thread("wallpaper watch", move || unsafe {
+        let mut k = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"Control Panel\Desktop"), None, KEY_NOTIFY, &mut k).is_err() {
+            return;
+        }
+        let Ok(e) = CreateEventW(None, false, false, None) else { return };
+        while RegNotifyChangeKeyValue(k, false, REG_NOTIFY_CHANGE_LAST_SET, Some(e), true).is_ok() && WaitForSingleObject(e, INFINITE) == WAIT_OBJECT_0 {
+            post(());
+        }
+    });
 }
 
 /// Pictures to choose from: next to the current one, in Pictures\Wallpapers, and the ones that come with Windows.

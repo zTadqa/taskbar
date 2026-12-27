@@ -191,6 +191,10 @@ pub struct Tidy {
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
+    Browse(usize),
+    NextHit(usize),
+    GoDesktop,
+    NewDesktop,
     Memory(MemoryAct),
     None,
     Open(What),
@@ -523,6 +527,7 @@ pub struct State {
     pub screen_day: i64,
     pub wifi_ask: Option<String>,
     pub switch_mode: SwitchMode,
+    pub desktops: crate::desktops::Desktops,
     pub switch: Vec<isize>,
     pub monitor: isize,
     /// The main one of the screens with a bar.
@@ -616,6 +621,7 @@ impl State {
             screen_day: 0,
             wifi_ask: None,
             switch_mode: SwitchMode::Idle,
+            desktops: Default::default(),
             switch: vec![],
             monitor: 0,
             main: 0,

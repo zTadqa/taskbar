@@ -1,0 +1,246 @@
+//! A single camera for every hinge. Only the wallpaper and the narrow folded faces
+//! live here. The sheet's controls and DWM pictures stay at their final resolution.
+use crate::{
+    surface::Cx,
+    ui::Ui,
+    views::{fold, topic},
+};
+use smooth_compose::{
+    glass::{fade, span},
+    Gfx, Layer,
+};
+use smooth_core::{
+    color::{rgb, Color},
+    fold::{Fold, Leaf, EYE},
+};
+use smooth_motion::lift::{Curve, CLOSE, OPEN, TURN};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use windows::{core::*, UI::Composition::*};
+use windows_numerics::{Matrix4x4, Vector2, Vector3};
+
+pub fn shadow(v: &SpriteVisual, k: f32, blur: f32, y: f32, color: Color) -> Result<()> {
+    let s = v.Compositor()?.CreateDropShadow()?;
+    s.SetBlurRadius(blur * k)?;
+    s.SetOffset(Vector3 { X: 0., Y: y * k, Z: 0. })?;
+    s.SetColor(smooth_compose::glass::ui_color(color))?;
+    s.SetMask(&v.Brush()?)?;
+    v.SetShadow(&s)
+}
+
+pub struct Rack {
+    pub root: ContainerVisual,
+    camera: ContainerVisual,
+    behind: Layer,
+    add: Layer,
+    faces: Vec<Face>,
+    pub controls: Option<Box<crate::surface::Surface>>,
+    pub layout: Fold,
+    pub closing: Option<Instant>,
+    full: Fold,
+    art: Vec<usize>,
+    query: String,
+    reduced: bool,
+}
+
+struct Face {
+    index: usize,
+    layer: Layer,
+    label: Layer,
+    paths: [Curve; 5],
+    since: Instant,
+}
+
+fn pose(f: &Fold, i: usize) -> Option<[f32; 5]> {
+    if i == f.open {
+        return Some([f.sheet.x, f.sheet.w, f.sheet.h, 0., 0.]);
+    }
+    f.leaves.iter().find(|l| l.index == i).map(|l| [l.face.x, l.face.w, l.face.h, l.z, l.angle])
+}
+
+impl Face {
+    fn new(gfx: &Rc<Gfx>, index: usize, start: [f32; 5]) -> Result<Self> {
+        let layer = gfx.layer()?;
+        let label = gfx.layer()?;
+        layer.visual.Children()?.InsertAtTop(&label.visual)?;
+        layer.visual.SetRotationAxis(Vector3 { X: 0., Y: 1., Z: 0. })?;
+        Ok(Self { index, layer, label, paths: start.map(|v| Curve::travel((v, 0.), v, 0., 0.)), since: Instant::now() })
+    }
+
+    fn paint(&self, cx: &Cx, f: &Fold, leaf: Option<Leaf>) -> Result<()> {
+        let size = leaf.map_or(f.sheet, |l| l.face);
+        let scale = if leaf.is_some() { cx.scale } else { cx.scale.min(0.55) };
+        self.layer.paint(size.w, size.h, scale, |p| match leaf {
+            Some(l) => fold::leaf(p, cx.st, f, l),
+            None => fold::sheet(p, cx.st, f),
+        })?;
+        self.layer.stretch()?;
+        shadow(&self.layer.visual, cx.scale, 36., 18., rgb(0x010616).alpha(if cx.st.pal.dark { 0.48 } else { 0.22 }))?;
+        let (height, v) = (size.h * cx.scale, &self.layer.visual);
+        v.SetSize(Vector2 { X: size.w * cx.scale, Y: height })?;
+        v.SetCenterPoint(Vector3 { X: 0., Y: height / 2., Z: 0. })?;
+        self.label.visual.SetIsVisible(leaf.is_some())?;
+        Ok(())
+    }
+
+    fn aim(&mut self, target: [f32; 5], stage_height: f32, k: f32, time: f32, now: Instant) -> Result<()> {
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f32();
+        let v = &self.layer.visual;
+        let size = v.Size()?;
+        v.SetOffset(Vector3 { X: 0., Y: (stage_height * k - size.Y) / 2., Z: 0. })?;
+        let names = [h!("Offset.X"), h!("Scale.X"), h!("Scale.Y"), h!("Offset.Z"), h!("RotationAngle")];
+        let factors = [k, k / size.X, k / size.Y, k, 1.];
+        let c = v.Compositor()?;
+        for i in 0..5 {
+            let from = self.paths[i].at(elapsed);
+            let to = target[i];
+            let curve = Curve::travel(from, to, 0., time);
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            if time > 0. && from != (to, 0.) {
+                a.InsertKeyFrame(0., from.0 * factors[i])?;
+                // A cubic in time becomes a Bezier with equally spaced control points.
+                // This preserves the tangent we sample if the user reverses midway.
+                for (j, (t, [x, u, ..])) in curve.pieces.iter().enumerate() {
+                    let (end, y, v) = curve.pieces.get(j + 1).map_or((time, to, 0.), |(t, [x, v, ..])| (*t, *x, *v));
+                    if (y - x).abs() < 1e-5 {
+                        a.InsertKeyFrame(end / time, y * factors[i])?;
+                    } else {
+                        let q = (end - t) / (3. * (y - x));
+                        let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 1. / 3., Y: u * q }, Vector2 { X: 2. / 3., Y: 1. - v * q })?;
+                        a.InsertKeyFrameWithEasingFunction(end / time, y * factors[i], &ease)?;
+                    }
+                }
+            } else {
+                a.InsertKeyFrame(1., to * factors[i])?;
+            }
+            a.SetDuration(span(Duration::from_secs_f32(if from == (to, 0.) { 0.001 } else { time.max(0.001) })))?;
+            a.SetStopBehavior(AnimationStopBehavior::SetToFinalValue)?;
+            v.StartAnimation(names[i], &a)?;
+            self.paths[i] = curve;
+        }
+        self.since = now;
+        Ok(())
+    }
+}
+
+impl Rack {
+    pub fn new(cx: &Cx) -> Result<Self> {
+        let c = &cx.gfx.compositor;
+        let root = c.CreateContainerVisual()?;
+        let camera = c.CreateContainerVisual()?;
+        let behind = cx.gfx.layer()?;
+        let add = cx.gfx.layer()?;
+        root.Children()?.InsertAtTop(&behind.visual)?;
+        root.Children()?.InsertAtTop(&camera)?;
+        root.Children()?.InsertAtTop(&add.visual)?;
+        add.paint(48., 48., cx.scale, |p| fold::plus(p, cx.st))?;
+        let full = fold::layout(cx.st, cx.ctx, true);
+        Ok(Self { root, camera, behind, add, faces: vec![], controls: None, layout: full.clone(), closing: None, full, art: vec![], query: String::new(), reduced: cx.motion.reduced })
+    }
+
+    /// Cache the wallpaper surfaces with the rest of the style. Nothing is attached
+    /// to the screen or animated until the shortcut arrives.
+    pub fn prepare(cx: &Cx) -> Result<Self> {
+        let mut rack = Self::new(cx)?;
+        rack.place(cx, topic::ALL, false, true)?;
+        Ok(rack)
+    }
+
+    pub fn place(&mut self, cx: &Cx, dirty: u32, opening: bool, prepare: bool) -> Result<()> {
+        let (k, st) = (cx.scale, cx.st);
+        let f = fold::layout(st, cx.ctx, false);
+        let start = self.faces.is_empty() || opening;
+        let returning = self.closing.take().is_some();
+        let turn = self.layout.open != f.open;
+        let geometry = start || returning || f != self.layout || self.reduced != cx.motion.reduced;
+        let paint = self.faces.is_empty() || turn || f.sheet != self.layout.sheet || self.art != st.desktops.art || dirty == topic::ALL || self.behind.stale();
+        let query = st.draft(crate::state::Field::Filter);
+        let sides = paint || f != self.layout || self.query != query || dirty & (topic::ICONS | topic::EDIT | topic::APPS) != 0;
+        if !geometry && !sides {
+            return Ok(());
+        }
+        self.full = fold::layout(st, cx.ctx, true);
+        self.reduced = cx.motion.reduced;
+        let stage = f.stage.scale(k);
+        if paint {
+            self.root.SetSize(Vector2 { X: stage.w, Y: stage.h })?;
+            self.root.SetOffset(Vector3 { X: stage.x, Y: stage.y, Z: 0. })?;
+            let d = EYE * k;
+            self.camera.SetTransformMatrix(Matrix4x4 { M11: 1., M22: 1., M33: 1., M44: 1., M31: -stage.w / (2. * d), M32: -stage.h / (2. * d), M34: -1. / d, ..Default::default() })?;
+            // The sheets keep clear of the bar, what lies behind them covers the whole screen.
+            let (w, h) = (cx.ctx.w, cx.ctx.h);
+            self.behind.paint(w, h, (480. / w).min(k), |p| fold::background(p, st, &f))?;
+            self.behind.stretch()?;
+            self.behind.visual.SetSize(Vector2 { X: w * k, Y: h * k })?;
+            self.behind.visual.SetOffset(Vector3 { X: -stage.x, Y: -stage.y, Z: 0. })?;
+            self.art.clone_from(&st.desktops.art);
+        }
+        let time = if self.reduced {
+            0.
+        } else if start || returning {
+            OPEN
+        } else {
+            TURN
+        };
+        let kids = self.camera.Children()?;
+        let now = Instant::now();
+        if geometry {
+            kids.RemoveAll()?;
+            self.faces.retain(|a| pose(&f, a.index).is_some());
+        }
+        for (i, leaf) in f.leaves.iter().map(|l| (l.index, Some(*l))).chain([(f.open, None)]) {
+            let to = pose(&f, i).unwrap();
+            let face = if let Some(n) = self.faces.iter().position(|a| a.index == i) {
+                &mut self.faces[n]
+            } else {
+                let from = pose(&self.full, i).unwrap_or(to);
+                self.faces.push(Face::new(cx.gfx, i, from)?);
+                self.faces.last_mut().unwrap()
+            };
+            if paint || leaf.is_some() && f != self.layout {
+                face.paint(cx, &f, leaf)?;
+            }
+            if let Some(l) = leaf.filter(|_| sides) {
+                face.label.paint(l.face.w, l.face.h, k, |p| fold::label(&Ui::new(p, st, cx.ctx), &f, l))?;
+                // Let the outgoing sheet narrow before its label appears.
+                if !start && !self.reduced && self.layout.open == i {
+                    fade(&face.label.visual, Some(0.), 1., Duration::from_millis(110), Duration::from_millis(115))?;
+                }
+            }
+            if geometry && !prepare {
+                if start && !returning {
+                    face.paths = pose(&self.full, i).unwrap_or(to).map(|v| Curve::travel((v, 0.), v, 0., 0.));
+                }
+                face.aim(to, f.stage.h, k, time, now)?;
+                kids.InsertAtTop(&face.layer.visual)?;
+            }
+        }
+        self.add.visual.SetOffset(Vector3 { X: f.add.x * k, Y: (f.add.y - f.stage.y) * k, Z: 0. })?;
+        if !prepare && (start || returning || turn && self.reduced) {
+            fade(&self.root, if returning { None } else { Some(0.) }, 1., Duration::from_millis(if self.reduced { 65 } else { 120 }), Duration::ZERO)?;
+        }
+        query.clone_into(&mut self.query);
+        self.layout = f;
+        Ok(())
+    }
+
+    pub fn close(&mut self, k: f32, unfold: bool) -> Result<()> {
+        if self.closing.is_some() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if !self.reduced && unfold {
+            for face in &mut self.faces {
+                if let Some(to) = pose(&self.full, face.index) {
+                    face.aim(to, self.full.stage.h, k, CLOSE, now)?;
+                }
+            }
+        }
+        let time = Duration::from_millis(if self.reduced { 65 } else { 210 });
+        fade(&self.root, None, 0., time, Duration::ZERO)?;
+        self.closing = Some(now + time);
+        Ok(())
+    }
+}
