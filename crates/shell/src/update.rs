@@ -52,17 +52,18 @@ fn gh(args: &[&str]) -> Option<Vec<u8>> {
 
 pub fn look(link: &Link) {
     let link = link.clone();
-    thread("update", move || {
-        let path = format!("repos/{REPO}/releases/latest");
-        let text = match web::get(&format!("https://api.github.com/{path}")) {
-            Err(e) if web::missing(&e) => Ok(gh(&[&path]).map(|b| String::from_utf8_lossy(&b).into_owned())),
-            r => r.map(Some),
-        };
-        link.send(Msg::Release(match text {
-            Ok(t) => t.and_then(|t| release::read(&t)).map_or(Answer::Nothing, Answer::Newest),
-            Err(_) => Answer::Silence,
-        }));
-    });
+    thread("update", move || link.send(Msg::Release(ask())));
+}
+fn ask() -> Answer {
+    let path = format!("repos/{REPO}/releases/latest");
+    let text = match web::get(&format!("https://api.github.com/{path}")) {
+        Err(e) if web::missing(&e) => Ok(gh(&[&path]).map(|b| String::from_utf8_lossy(&b).into_owned())),
+        r => r.map(Some),
+    };
+    match text {
+        Ok(t) => t.and_then(|t| release::read(&t)).map_or(Answer::Nothing, Answer::Newest),
+        Err(_) => Answer::Silence,
+    }
 }
 
 /// Fetch it and put it in place. When that has worked, this program only has to end.
@@ -184,6 +185,14 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "asks GitHub"]
+    fn the_newest_release_can_be_found_and_fetched() {
+        let Answer::Newest(r) = ask() else { panic!("nothing found in {REPO}") };
+        let b = web::fetch(&r.url, LARGEST as usize, |_| {}).expect("without signing in");
+        assert_eq!((b.len() as u64, sha256(&b)), (r.size, r.sum));
+        println!("{} from {}", r.version, r.url);
+    }
     #[test]
     fn names_of_the_files() {
         let exe = Path::new(r"C:\Some.folder\smooth.exe");

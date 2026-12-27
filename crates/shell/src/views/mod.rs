@@ -98,7 +98,7 @@ pub fn topics(st: &State, w: &What) -> u32 {
                     _ => 0,
                 }
         }
-        What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY | RAM | LIMITS,
+        What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY | RAM | LIMITS | UPDATE,
         // The wallpaper is already painted at full width. Only the row of waiting apps changes on hover.
         What::Island(I::Desktop) => WALL | APPS | if st.away() { ICONS | SLIT } else { 0 },
         // Part of the status island.
@@ -122,7 +122,7 @@ pub fn topics(st: &State, w: &What) -> u32 {
         What::Update => UPDATE | VIEW,
         What::Toast(_) => NOTES | ICONS,
         What::Switcher => VIEW | ICONS | EDIT | APPS,
-        What::Quick(Quick::Main) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER | STATS,
+        What::Quick(Quick::Main) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER | STATS | UPDATE,
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
         What::Weather => WEATHER,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,

@@ -430,6 +430,12 @@ impl<'a, 'p> Ui<'a, 'p> {
             ink.paint(self.p, &self.c, r);
         }
     }
+    /// There is a new version this way.
+    pub fn news(&self, x: f32, y: f32) {
+        if self.st.update.newer().is_some() {
+            self.p.circle(x, y, 3.5, smooth_core::color::rgb(0xff3b30));
+        }
+    }
     pub fn icon_button(&mut self, r: Rect, glyph: char, label: &str, act: Act) -> &mut Spot {
         self.icon(glyph, r, 15.0, self.c.dim);
         self.spot(r, label, r.h / 2.0, act)

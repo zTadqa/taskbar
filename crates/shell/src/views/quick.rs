@@ -319,7 +319,9 @@ fn main(ui: &mut Ui, mut a: Rect, scrolling: bool) {
     ui.out.cuts.push(a.y);
     let mut foot = a.cut_top(FOOT);
     ui.icon_button(foot.cut_right(FOOT), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
-    ui.icon_button(foot.cut_right(FOOT), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
+    let set = foot.cut_right(FOOT);
+    ui.icon_button(set, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
+    ui.news(set.cx() + 9.0, set.cy() - 9.0);
     ui.icon_button(foot.cut_right(FOOT), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
     if let Some(b) = &st.battery {
         ui.spot(foot, tr("Power"), 12.0, Act::Open(What::Quick(Quick::Power)));

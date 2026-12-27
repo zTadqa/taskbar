@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.2
+
+- A red dot shows the way to a new version: beside Wi-Fi on the bar, on the settings button in Quick settings, and at *About*.
+- New versions now come from a public page, github.com/zTadqa/smooth. Everyone can update from there without signing in.
+- A new installation looks for new versions by itself. Nothing is installed until you say so.
+
 ## 0.7.1
 
 - Lists glide while you turn the wheel. Every notch used to stop them for a moment. Dragging the scroll bar of Start is smoother too.

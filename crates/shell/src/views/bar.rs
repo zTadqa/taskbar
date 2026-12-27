@@ -424,7 +424,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
             }
-            let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
+            let mut now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
+            if let Some(r) = st.update.newer() {
+                now += &format!(", {}", tr("Smooth {} is here").replace("{}", &r.version.to_string()));
+            }
             chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
                 if !st.in_use.microphone.is_empty() {
                     f.icon(g::MIC, 13.0, c.warn);
@@ -435,6 +438,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.gap(7.0);
                 }
                 f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
+                let (x, y) = (f.x + 1.0, f.h / 2.0 - 7.0);
+                if let Some(ui) = &f.ui {
+                    ui.news(x, y);
+                }
                 f.gap(8.0);
                 f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
                 if let Some(b) = &st.battery {

@@ -117,17 +117,17 @@ Replacing a part of the system is only acceptable if it can never leave you with
 
 ## Getting it
 
-Download [`Smooth-Setup.exe`](https://github.com/zTadqa/taskbar/releases/latest/download/Smooth-Setup.exe) and open it. That is all: it installs
+Download [`Smooth-Setup.exe`](https://github.com/zTadqa/smooth/releases/latest/download/Smooth-Setup.exe) and open it. That is all: it installs
 Smooth with the settings of this version, the way its maker uses it, starts it, and starts it with Windows from then on. No
 administrator rights are needed. The file is not signed, so Windows may warn about it the first time.
 
 Settings from an earlier Smooth are kept beside the new ones as `config.before-<number>.toml`. Opening the setup again, or updating,
 never touches your settings.
 
-The same from PowerShell: `irm https://raw.githubusercontent.com/zTadqa/taskbar/main/install.ps1 | iex`. If an AI assistant installs it for
+The same from PowerShell: `irm https://raw.githubusercontent.com/zTadqa/smooth/main/install.ps1 | iex`. If an AI assistant installs it for
 you, [AGENTS.md](AGENTS.md) tells it what to do.
 
-**Only the program**, without installing: `smooth.exe` from the [latest release](https://github.com/zTadqa/taskbar/releases/latest). It is one file:
+**Only the program**, without installing: `smooth.exe` from the [latest release](https://github.com/zTadqa/smooth/releases/latest). It is one file:
 
 ```
 smooth.exe --try        beside the Windows taskbar, no keys taken
@@ -178,7 +178,7 @@ else talks to the network only once you switch it on:
 
 | | |
 |---|---|
-| New versions | nothing about you or your computer, to [GitHub](https://github.com/zTadqa/taskbar/releases) |
+| New versions | nothing about you or your computer, to [GitHub](https://github.com/zTadqa/smooth/releases) |
 | Weather | what you type to find your town, then its coordinates, to [Open-Meteo](https://open-meteo.com) |
 | GitHub activity | your public contributions page, once you enter a user name |
 | Calendars | the `.ics` addresses you add |

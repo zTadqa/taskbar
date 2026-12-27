@@ -1,12 +1,12 @@
 # Installs the latest Smooth of this repository for the current user, with the settings that come along.
 # Settings from before are kept beside the new ones as config.before-<number>.toml. Run again, it only updates the program.
-#   irm https://raw.githubusercontent.com/zTadqa/taskbar/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/zTadqa/smooth/main/install.ps1 | iex
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $release = Invoke-RestMethod 'https://api.github.com/repos/zTadqa/taskbar/releases/latest' -UseBasicParsing
+    $release = Invoke-RestMethod 'https://api.github.com/repos/zTadqa/smooth/releases/latest' -UseBasicParsing
     $file = $release.assets | Where-Object name -eq 'smooth.exe'
     $folder = Join-Path $env:TEMP "smooth-$($release.tag_name)-$PID"
     New-Item -ItemType Directory -Force $folder | Out-Null

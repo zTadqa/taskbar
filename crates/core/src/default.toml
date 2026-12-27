@@ -11,7 +11,7 @@ clips_key = false
 clock = "h24"
 week_starts_monday = true
 welcomed = true
-updates = false
+updates = true
 
 [look]
 theme = "auto"

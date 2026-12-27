@@ -207,6 +207,13 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.update = new_version(true);
             What::Settings(Page::About)
         }
+        "news-bar" | "news-quick" => {
+            st.update = new_version(true);
+            if name == "news-bar" {
+                return Some(vec![]);
+            }
+            What::Quick(Quick::Main)
+        }
         "newer" => {
             st.update = new_version(true);
             What::Home

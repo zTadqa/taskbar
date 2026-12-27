@@ -56,8 +56,8 @@ pub fn draw(ui: &mut Ui, p: Page) {
         ui.icon(gl, q.cut_left(18.0), 15.0, if on { c.on_accent } else { c.dim });
         q.cut_left(11.0);
         ui.text(name, q, 13.0, if on { 600 } else { 400 }, c.text);
-        if x == Page::About && ui.st.update.newer().is_some() {
-            ui.p.circle(r.right() - 14.0, r.cy(), 3.5, c.accent);
+        if x == Page::About {
+            ui.news(r.right() - 14.0, r.cy());
         }
     }
     ui.p.fill(rect(a.x, a.y + 16.0, 1.0, a.h - 32.0), 0.0, c.line);
