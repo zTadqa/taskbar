@@ -10,7 +10,7 @@ Needs Windows 11 on x64. No administrator rights. Tell the person that their Smo
 file kept, then run this in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/zTadqa/smooth/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/zTadqa/taskbar/main/install.ps1 | iex
 ```
 
 From a clone, `powershell -ExecutionPolicy Bypass -File install.ps1` does the same. [`install.ps1`](install.ps1) is short; read it first if you like.

@@ -3,6 +3,10 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.3
+
+- New versions come from github.com/zTadqa/taskbar, which is now public. The other page is gone.
+
 ## 0.7.2
 
 - A red dot shows the way to a new version: beside Wi-Fi on the bar, on the settings button in Quick settings, and at *About*.
