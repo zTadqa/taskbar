@@ -56,7 +56,16 @@ impl Gfx {
             let d3d = d3d_device()?;
             let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
             let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1), work: Cell::default() }))
+            Ok(Rc::new(Gfx {
+                compositor,
+                shared: Rc::new(Shared::new(&factory)?),
+                factory,
+                device: RefCell::new(device),
+                d3d: RefCell::new(d3d),
+                surfaces,
+                generation: Cell::new(1),
+                work: Cell::default(),
+            }))
         }
     }
     /// Only what is needed to measure text.

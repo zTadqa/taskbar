@@ -38,7 +38,8 @@ fn protected(focus: isize) -> Option<(HWND, u32, String)> {
 }
 
 /// Even in the helper we cannot use MemoryEmptyWorkingSets, which would trim the foreground app too.
-pub fn light(only: Option<&str>) -> bool {
+/// `spare`: paths of programs to leave alone as well, in small letters.
+pub fn light(only: Option<&str>, spare: &[String]) -> bool {
     let focus = wins::foreground();
     let Some((owner, host, path)) = protected(focus) else { return false };
     let protected = path.to_lowercase();
@@ -50,12 +51,11 @@ pub fn light(only: Option<&str>) -> bool {
             return;
         }
         let path = exe.to_lowercase();
-        if path == protected || path.ends_with(r"\smooth.exe") || path.ends_with(r"\smooth-clean.exe") {
+        if path == protected || spare.contains(&path) || path.ends_with(r"\smooth.exe") || path.ends_with(r"\smooth-clean.exe") {
             return;
         }
         // Do not act on a stale foreground snapshot if the user switches apps.
-        if focus != wins::foreground() || wins::pid(owner) != host
-            || owner != util::hwnd(focus) && unsafe { GetPropW(util::hwnd(focus), w!("SmoothMemoryFront")).0 } != owner.0 {
+        if focus != wins::foreground() || wins::pid(owner) != host || owner != util::hwnd(focus) && unsafe { GetPropW(util::hwnd(focus), w!("SmoothMemoryFront")).0 } != owner.0 {
             ok = false;
             return;
         }
@@ -144,7 +144,7 @@ fn set<T>(class: u32, mut data: T) -> bool {
 /// Called only by the short-lived elevated helper. A failed step must not skip subsequent steps.
 pub fn deep(mask: u8) -> u8 {
     let mut failed = 0;
-    if mask & APPS != 0 && !(enable(SE_DEBUG_NAME) && light(None)) {
+    if mask & APPS != 0 && !(enable(SE_DEBUG_NAME) && light(None, &[])) {
         failed |= APPS;
     }
     if mask & FILE_CACHE != 0 && !(enable(SE_INCREASE_QUOTA_NAME) && set(81, FileCache { min: usize::MAX, max: usize::MAX, ..Default::default() })) {
@@ -171,6 +171,16 @@ pub fn deep(mask: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs a window in front"]
+    fn spared_programs_keep_their_memory() {
+        let mut child = std::process::Command::new("ping").args(["-n", "9", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let path = util::process_path(child.id()).unwrap();
+        let (spared, trimmed) = (light(Some(&path), &[path.to_lowercase()]), light(Some(&path), &[]));
+        let _ = (child.kill(), child.wait());
+        assert_eq!((spared, trimmed), (false, true));
+    }
 
     #[test]
     fn native_layouts() {

@@ -9,6 +9,7 @@ use crate::views;
 use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
+use smooth_compose::veil::Veil;
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
 use smooth_core::button::Button;
 use smooth_core::config::{Edge, Hide, Island};
@@ -193,6 +194,8 @@ pub struct Overlay {
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
     hide_at: Option<Instant>,
+    /// The desktop over everything but the bar, and the window it is in.
+    veil: Option<(Veil, isize)>,
 }
 
 impl Overlay {
@@ -258,6 +261,7 @@ impl Overlay {
             unseen: false,
             kept_off: false,
             hide_at: None,
+            veil: None,
         };
         win::visible(show, true);
         win::visible(input, true);
@@ -298,7 +302,13 @@ impl Overlay {
             self.bars.Children()?.Remove(&h.glass.root)?;
         }
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain(self.cards.iter_mut().map(|c| &mut c.1)).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self
+            .bar
+            .iter_mut()
+            .map(|b| &mut b.1)
+            .chain(self.cards.iter_mut().map(|c| &mut c.1))
+            .chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten())
+        {
             s.redo(&cx, &self.style)?;
         }
         if motion.reduced {
@@ -477,8 +487,18 @@ impl Overlay {
                 }
                 (None, Some(p)) => {
                     let r = rect_of(&p);
-                    let s = Surface::new(&cx, &self.style, size, &p.what, r, anchor)?;
-                    self.panels.Children()?.InsertAtTop(&s.glass.root)?;
+                    // Start called back while it is still on its way out.
+                    let back = self.leaving.iter().position(|(s, _)| p.what == What::Start && s.what == p.what);
+                    let s = if let Some(n) = back {
+                        let mut s = self.leaving.remove(n).0;
+                        s.page.clear_highlights();
+                        s.update(&cx, &p.what, r, dirty, None)?;
+                        s
+                    } else {
+                        let s = Surface::new(&cx, &self.style, size, &p.what, r, anchor)?;
+                        self.panels.Children()?.InsertAtTop(&s.glass.root)?;
+                        s
+                    };
                     let at = match &p.what {
                         What::Menu(_) => (p.from.x, p.from.y),
                         _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
@@ -495,7 +515,7 @@ impl Overlay {
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
                     if s.what == What::Start {
-                        s.glass.fold(SMALL, motion.popover().mul_f32(1.7))?;
+                        s.glass.fold(SMALL, motion.retreat(), motion.popover())?;
                     } else {
                         s.glass.pop_out(motion.popover().mul_f32(0.8))?;
                     }
@@ -507,13 +527,19 @@ impl Overlay {
         self.corner(st, motion, dirty)?;
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {
-            self.pictures(motion);
             // The picture of the chosen window grows with its tile.
             let up = self.sheet.as_ref().filter(|s| !s.page.out.thumbs.is_empty()).and_then(|s| {
                 let r = s.page.out.chosen?.0;
                 Some((px(r.offset(s.rect.x, s.rect.y), self.scale), crate::ui::growth(r)))
             });
-            self.thumbs.raise(up, motion.pop());
+            // With reduced motion the first show commits immediately. Give it the selection first.
+            if motion.reduced {
+                self.thumbs.raise(up, None);
+            }
+            self.pictures(motion);
+            if !motion.reduced {
+                self.thumbs.raise(up, motion.pop());
+            }
         }
         self.button_view(st, motion)?;
         self.mask(st);
@@ -548,7 +574,7 @@ impl Overlay {
 
     /// Where the pointer calls the button, on the desktop.
     pub fn button_call(&self, st: &State) -> Rect {
-        let (w, h) = (91.0 * self.scale, 10.0 * self.scale);
+        let (w, h) = (smooth_core::button::CALL.0 * self.scale, smooth_core::button::CALL.1 * self.scale);
         let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 - h } else { 0.0 };
         rect(self.m.x as f32 + (self.m.w as f32 - w) / 2.0, self.m.y as f32 + y, w, h)
     }
@@ -910,7 +936,7 @@ impl Overlay {
     }
     /// An island rises to meet the pointer.
     pub fn lift(&self, st: &State, i: Island, up: bool, motion: Motion) {
-        let Some(s) = self.surface(Slot::Bar(i)).filter(|s| i != Island::Apps && (!up || matches!(s.what, What::Island(_)))) else { return };
+        let Some(s) = self.surface(Slot::Bar(i)).filter(|s| !matches!(i, Island::Apps | Island::Desktop) && (!up || matches!(s.what, What::Island(_)))) else { return };
         let dy = if st.cfg.bar.edge == Edge::Bottom { -3.0 } else { 3.0 } * self.scale;
         let _ = s.glass.lift(if up && !motion.reduced { dy.round() } else { 0.0 }, motion.follow());
     }
@@ -929,7 +955,7 @@ impl Overlay {
             }
             let (w, h) = ((size.0 * k).round(), (size.1 * k).round());
             // By its lower part, so that the place it goes to can be seen.
-            let v = Held::new(&self.gfx, b, (w, h), (w / 2.0, h * 0.86), k, motion.follow())?;
+            let v = Held::new(&self.gfx, b, (w, h), ((w / 2.0).round(), (h * 0.86).round()), k, motion.follow())?;
             self.panels.Children()?.InsertAtTop(&v.root)?;
             self.held = Some(v);
             // Over windows that stay on top as well.
@@ -993,7 +1019,13 @@ impl Overlay {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain(self.cards.iter_mut().map(|c| &mut c.1)).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self
+            .bar
+            .iter_mut()
+            .map(|b| &mut b.1)
+            .chain(self.cards.iter_mut().map(|c| &mut c.1))
+            .chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten())
+        {
             soon(s.tick(now));
         }
         for c in self.carriers.iter().map(|c| &c.1).chain(self.cards.iter().map(|c| &c.2)) {
@@ -1038,6 +1070,47 @@ impl Overlay {
         soon(self.hide_at);
         next
     }
+    /// Where the desktop comes out of, in pixels: the slit, or the middle of the edge without one.
+    fn slit(&self) -> Rect {
+        px(self.island(Island::Desktop).unwrap_or_else(|| rect(self.ctx.w / 2.0, self.ctx.h - views::bar::H, 0.0, views::bar::H)), self.scale)
+    }
+    fn hang(&mut self, open: Rect, radius: f32) {
+        self.uncover();
+        let Ok(win) = win::veil(self.m.x, self.m.y, self.m.w, self.m.h) else { return };
+        let (desktop, x, y) = smooth_platform::wins::desktop();
+        match Veil::new(win, desktop, (x - self.m.x, y - self.m.y), open, radius) {
+            Ok(v) => {
+                self.veil = Some((v, win));
+                win::visible(win, true);
+                win::raise(win);
+                self.raise();
+            }
+            // Then the windows go and come without it.
+            Err(_) => win::destroy(win),
+        }
+    }
+    /// The desktop opens out of the slit, or closes into it.
+    pub fn unveil(&mut self, open: bool, motion: Motion) {
+        let (slit, round) = (self.slit(), views::bar::SLIT_ROUND * self.scale);
+        if open && self.veil.is_none() {
+            self.hang(slit, round);
+        }
+        let all = rect(0.0, 0.0, self.m.w as f32, self.m.h as f32);
+        let (to, radius) = if open { (all, 0.0) } else { (slit, round) };
+        if let Some((v, _)) = &mut self.veil {
+            let _ = v.go(to, radius, motion.sink());
+        }
+    }
+    /// All of the desktop at once.
+    pub fn cover(&mut self) {
+        self.hang(rect(0.0, 0.0, self.m.w as f32, self.m.h as f32), 0.0);
+    }
+    pub fn uncover(&mut self) {
+        if let Some((v, win)) = self.veil.take() {
+            drop(v);
+            win::destroy(win);
+        }
+    }
     pub fn raise(&self) {
         if self.side != Side::Gone || self.button.is_some_and(|b| b != Button::Away) {
             win::raise(self.show);
@@ -1051,6 +1124,7 @@ impl Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         self.thumbs.clear();
+        self.uncover();
         self.strip = None;
         crate::uia::forget(self.input);
         crate::drop::refuse(self.input);

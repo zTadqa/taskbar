@@ -179,10 +179,11 @@ pub fn is_taker(program: &str) -> bool {
 /// through helpers; for those `keys` counts, the seconds since the keys for a screenshot were pressed.
 pub fn is_shot(program: &str, keys: Option<u64>) -> bool {
     const HELPERS: [&str; 7] = ["", "explorer", "csrss", "svchost", "dllhost", "shellexperiencehost", "applicationframehost"];
-    is_taker(program) || keys.is_some_and(|s| s <= 60) && {
-        let p = program.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
-        HELPERS.contains(&p.strip_suffix(".exe").unwrap_or(&p))
-    }
+    is_taker(program)
+        || keys.is_some_and(|s| s <= 60) && {
+            let p = program.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+            HELPERS.contains(&p.strip_suffix(".exe").unwrap_or(&p))
+        }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

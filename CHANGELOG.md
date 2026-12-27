@@ -3,6 +3,24 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.0
+
+- A slit at the end of the bar opens the desktop: click it to put every window away, hold it to look for a moment. While the
+  desktop is out your apps wait in it behind frosted glass. Point at it and they come forward: click one to call back only that app,
+  or click around them to bring everything back. Switch it off in *Settings → Bar*.
+- Start has a scroll bar. Drag it, or click anywhere along it.
+- Start shows the picture of your Windows account instead of a letter.
+- The button that calls the bar back answers to a click at once. A click right after the pointer arrived used to be lost.
+- AI limits is a ring beside the clock.
+- Windows in Alt+Tab, in Win+Tab and above the bar are sharp.
+- *Settings → Tidy this PC*: what starts with Windows, what keeps the computer busy, quieter background apps during games, and
+  leftover files. It asks before it ends or deletes anything, and one button puts the settings back.
+- Start closes in one even movement and turns around where it is when you press again. Other panels fade evenly too.
+- Opening a panel again within a minute no longer waits for memory that was just given back.
+- Automatic memory cleaning waits until you have not touched anything for five seconds, and leaves programs with a window alone.
+- Weather is off unless you switch it on in *Settings → Weather and accounts*. Off, nothing is asked for.
+- AI limits are not asked for during full-screen games and films.
+
 ## 0.6.2
 
 - Much less work at rest. Smooth asked Windows for all its notifications every 1.5 seconds; now only after one has come or gone. With 50 of

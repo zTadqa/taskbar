@@ -41,6 +41,8 @@ pub enum Grab {
     /// The slider and its box.
     Slide(Slide, Rect, Slot, Place),
     Text(Field, Slot),
+    /// A scroll bar, and how far below the top of its handle.
+    Scroll(Slot, f32),
     /// An app being moved along the bar.
     App(String, isize),
     Island(Island),
@@ -68,6 +70,9 @@ impl App {
             Ev::Mouse(down) => self.edge_button(down),
             Ev::Leave(h) => {
                 self.warm_button(h, None);
+                if matches!(self.grab, Grab::None) {
+                    self.warm_rail(None);
+                }
                 // Automatic checks only pretend to have a pointer, so Windows says it is not here.
                 if matches!(self.grab, Grab::None) && !self.run.hands_off {
                     if let Some(n) = self.index(h) {
@@ -129,6 +134,8 @@ impl App {
             Grab::None => {
                 self.point(n, Some((x, y)));
                 self.point_clip();
+                let rail = self.rail_at(n, x, y).map(|(slot, _)| (h, slot));
+                self.warm_rail(rail);
             }
             Grab::Press { slot, place, x: px, y: py, take: Some(id), button: Button::Left, .. } => {
                 if (x - px).hypot(y - py) > TAKE_DRAG {
@@ -153,7 +160,7 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
-                    (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
+                    (Slot::Bar(i), None) if far > ISLAND_DRAG && !matches!(i, Island::Pill | Island::Desktop) && self.shown.panel.is_none() => {
                         let i = *i;
                         let place = *place;
                         self.hide_tip();
@@ -186,6 +193,10 @@ impl App {
             Grab::Text(f, slot) => {
                 let (f, slot) = (*f, *slot);
                 self.place_caret(n, slot, f, x, true);
+            }
+            Grab::Scroll(slot, grip) => {
+                let (slot, grip) = (*slot, *grip);
+                self.scroll_to(n, slot, grip, y);
             }
             Grab::App(..) => self.drag_app(n, x),
             Grab::Island(i) => {
@@ -250,6 +261,12 @@ impl App {
             return;
         }
         let was = std::mem::replace(&mut self.hover, hit);
+        // The slit opens under the pointer.
+        let slit = matches!(hit, Some((_, Slot::Bar(Island::Desktop), _))).then(|| self.screens[n].m.id);
+        if self.st.slit != slit {
+            self.st.slit = slit;
+            self.dirty |= topic::SLIT;
+        }
         // Another surface than before: that one loses its highlight.
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
@@ -376,6 +393,11 @@ impl App {
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
         }
+        if let (Button::Left, Some((slot, grip))) = (button, self.rail_at(n, x, y)) {
+            win::capture(Some(h));
+            self.grab = Grab::Scroll(slot, grip);
+            return self.scroll_to(n, slot, grip, y);
+        }
         let Some((slot, place)) = hit else {
             if let (true, Button::Left, Some(b)) = (on_button, button, self.screens[n].button) {
                 self.close(true);
@@ -414,7 +436,9 @@ impl App {
                 Grab::Text(*f, slot)
             }
             _ => {
-                if button == Button::Left && matches!(slot, Slot::Bar(_)) {
+                if button == Button::Left && slot == Slot::Bar(Island::Desktop) {
+                    self.after(Tick::Peek, crate::desk::HOLD);
+                } else if button == Button::Left && matches!(slot, Slot::Bar(_)) {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
@@ -424,9 +448,7 @@ impl App {
     }
     /// What was pressed gives way and lights up at that point; `None` when it is let go.
     fn feel(&mut self, n: usize, slot: Slot, place: Place, at: Option<(f32, f32)>) {
-        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
-            s.page.press(cx, place, at.map(|(x, y)| (x - s.rect.x, y - s.rect.y)))
-        });
+        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.press(cx, place, at.map(|(x, y)| (x - s.rect.x, y - s.rect.y))));
     }
     /// A panel that has grown out of an island takes its place, but is not the bar.
     fn is_island(&self, n: usize, slot: Slot) -> bool {
@@ -453,8 +475,13 @@ impl App {
         }
         let (x, y) = self.screens[n].point(x, y);
         let monitor = self.screens[n].m.id;
-        let grab = std::mem::replace(&mut self.grab, Grab::None);
+        let mut grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
+        if self.peeked() {
+            if let Grab::Press { slot, place, .. } = std::mem::replace(&mut grab, Grab::None) {
+                self.feel(n, slot, place, None);
+            }
+        }
         match grab {
             Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
@@ -522,6 +549,7 @@ impl App {
     }
     /// The button was released where we could not see it.
     pub fn let_go(&mut self) {
+        self.peeked();
         match std::mem::replace(&mut self.grab, Grab::None) {
             Grab::None => {}
             Grab::Press { win, slot, place, .. } => {
@@ -544,7 +572,7 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Text(..) => {}
+            Grab::Text(..) | Grab::Scroll(..) => {}
         }
     }
 
@@ -658,6 +686,27 @@ impl App {
         self.hover = None;
         self.point(n, Some((x, y)));
         self.point_clip();
+    }
+    /// The scroll bar at a point, and where on its handle that is.
+    fn rail_at(&self, n: usize, x: f32, y: f32) -> Option<(Slot, f32)> {
+        let (slot, _) = self.screens[n].hit(&self.st, x, y).filter(|h| h.1.is_none())?;
+        let s = self.screens[n].surface(slot)?;
+        Some((slot, s.page.grip(x - s.rect.x, y - s.rect.y)?))
+    }
+    fn scroll_to(&mut self, n: usize, slot: Slot, grip: f32, y: f32) {
+        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
+            let what = s.what.clone();
+            s.page.drag(cx, &what, y - s.rect.y, grip)
+        });
+        self.hover = None;
+    }
+    fn warm_rail(&mut self, at: Option<(isize, Slot)>) {
+        let was = std::mem::replace(&mut self.rail, at);
+        for (on, (win, slot)) in [(false, was.filter(|w| at != Some(*w))), (true, at)].into_iter().filter_map(|(on, r)| Some((on, r?))) {
+            if let Some(n) = self.index(win) {
+                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.warm(cx, on));
+            }
+        }
     }
     /// Louder or quieter, and show how much.
     pub fn volume(&mut self, steps: i32) {

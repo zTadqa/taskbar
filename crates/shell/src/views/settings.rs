@@ -29,6 +29,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Ai => (g::BOLT, tr("AI limits")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
+        Page::Tidy => (g::CLEAN, tr("Tidy this PC")),
         Page::About => (g::INFO, tr("About")),
     }
 }
@@ -67,7 +68,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
     a.cut_top(8.0);
     // Measure the page by laying it out without painting.
     let h = {
-        let mut l = List { ui, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
+        let mut l = List { ui, a: rect(0.0, 0.0, a.w, 1e5), dry: true, icon: None };
         rows(&mut l, p);
         1e5 - l.a.h
     };
@@ -76,13 +77,14 @@ pub fn draw(ui: &mut Ui, p: Page) {
 
 pub fn body(ui: &mut Ui, p: Page) {
     let a = ui.p.area();
-    rows(&mut List { ui, a, dry: false }, p);
+    rows(&mut List { ui, a, dry: false, icon: None }, p);
 }
 
 struct List<'u, 'a, 'p> {
     ui: &'u mut Ui<'a, 'p>,
     a: Rect,
     dry: bool,
+    icon: Option<Rc<smooth_compose::Bitmap>>,
 }
 
 type Pick<'x> = (&'x str, bool, Change);
@@ -106,7 +108,11 @@ impl List<'_, '_, '_> {
         }
         let c = self.ui.c;
         self.ui.glass(r, ROW_RADIUS, Finish::Plain);
-        let q = r.inset(ROW_PAD, 0.0);
+        let mut q = r.inset(ROW_PAD, 0.0);
+        if let Some(icon) = self.icon.take() {
+            self.ui.p.image(&icon, q.cut_left(24.0).center(22.0, 22.0), 0.0, 1.0);
+            q.cut_left(10.0);
+        }
         let w = q.w - ctl - 14.0;
         if sub.is_empty() {
             self.ui.text(title, rect(q.x, q.y, w, q.h), 13.5, 400, c.text);
@@ -181,6 +187,80 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
+        Island::Desktop => tr("Show desktop"),
+    }
+}
+
+pub fn clear_label() -> &'static str {
+    // "Clear" alone is already the weather forecast.
+    if smooth_core::i18n::polish() {
+        tr("Clear files")
+    } else {
+        tr("Clear")
+    }
+}
+
+fn tidy(l: &mut List) {
+    let st = l.ui.st;
+    let t = &st.tidy;
+    l.section(tr("Starts with Windows"));
+    match &t.startup {
+        None => l.note(tr("Checking…")),
+        Some(rows) if rows.is_empty() => l.note(tr("No startup apps found.")),
+        Some(rows) => {
+            for entry in rows {
+                if !l.dry {
+                    // Use known app icons. Never resolve arbitrary startup commands or shortcuts.
+                    l.icon = st
+                        .apps
+                        .iter()
+                        .find(|app| app.name.eq_ignore_ascii_case(&entry.name) || !entry.icon.is_empty() && app.target.eq_ignore_ascii_case(&entry.icon))
+                        .and_then(|app| st.icon(&app.id));
+                }
+                if let Some(s) = &entry.switch {
+                    l.switch(&entry.name, "", s.enabled().unwrap_or_default(), Act::Startup(s.clone()));
+                } else {
+                    l.button(&entry.name, tr("Needs Windows Settings"), tr("Open"), Act::Url("ms-settings:startupapps".into()));
+                }
+            }
+        }
+    }
+    l.section(tr("Busy in the background"));
+    if !t.sampled {
+        l.note(tr("Checking…"));
+    } else if st.top.is_empty() {
+        l.note(tr("No busy background apps found."));
+    }
+    for app in &st.top {
+        let sub = format!("{:.0}% {}  ·  {}", app.cpu * 100.0, tr("Processor"), bytes(app.memory));
+        l.button(&st.app_name(&app.exe), &sub, tr("End"), Act::Open(What::Menu(Menu::End(app.exe.clone(), app.targets.clone()))));
+    }
+    l.section(tr("While a game runs"));
+    l.toggle(tr("Use less power for background apps"), tr("Their usual settings return when the game ends."), st.cfg.games.eco, |c| c.games.eco ^= true);
+    l.section(tr("Leftover files"));
+    if t.measuring {
+        l.note(if t.clearing { tr("Clearing…") } else { tr("Checking…") });
+    } else if let Some(n) = t.temp {
+        let title = tr("{} in your TEMP folder").replace("{}", &bytes(n));
+        let sub = tr("Files untouched for at least 3 days");
+        if n == 0 {
+            let _ = l.row(&title, sub, 0.0);
+        } else {
+            l.button(&title, sub, clear_label(), Act::Open(What::Menu(Menu::ClearTemp)));
+        }
+    } else {
+        l.note(tr("Could not check your TEMP folder."));
+    }
+    if let Some(n) = t.removed {
+        l.note(&tr("Removed {}.").replace("{}", &bytes(n)));
+    }
+    l.section(tr("Put everything back"));
+    let title = tr("Undo startup changes and turn off power saving");
+    let sub = tr("Deleted files cannot be recovered.");
+    if t.saving {
+        let _ = l.row(title, sub, 0.0);
+    } else {
+        l.button(title, sub, tr("Restore"), Act::PutBack);
     }
 }
 
@@ -243,7 +323,7 @@ fn rows(l: &mut List, p: Page) {
                 );
             }
             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
-            l.toggle(tr("Hide under windows"), tr("Pause at the middle of the edge, then click to bring the bar back"), cfg.bar.hide == Hide::Button, |c| {
+            l.toggle(tr("Hide under windows"), tr("Click the middle of the edge to bring the bar back"), cfg.bar.hide == Hide::Button, |c| {
                 c.bar.hide = if c.bar.hide == Hide::Button { Hide::Never } else { Hide::Button };
             });
             if cfg.bar.hide != Hide::Button {
@@ -265,9 +345,10 @@ fn rows(l: &mut List, p: Page) {
                 l.button(tr("Deep clean"), st.memory.notice, tr("Remove"), Act::Memory(MemoryAct::Remove));
             }
             l.section(tr("Islands"));
+            l.toggle(tr("Show desktop"), tr("A slit at the end of the bar. Hold it to peek."), cfg.bar.desktop, |c| c.bar.desktop ^= true);
             l.note(tr("Drag islands along the bar to arrange them."));
             l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
-            for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray) {
+            for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && !matches!(i, Island::Tray | Island::Desktop)) {
                 let on = cfg.bar.order.contains(&i);
                 l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
             }
@@ -445,22 +526,25 @@ fn rows(l: &mut List, p: Page) {
             l.pick(tr("Numbers and rings show"), "", picks!(cfg.ai.count, ai.count; tr("What is left") => Count::Left, tr("What is used") => Count::Used));
             l.pick(tr("Which limit"), "", picks!(cfg.ai.number, ai.number; tr("The most used") => Number::Fullest, tr("Session") => Number::Session, tr("Week") => Number::Week));
             let on = cfg.bar.order.contains(&Island::Ai);
-            l.switch(tr("Show this island"), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != Island::Ai) } else { c.bar.order.push(Island::Ai) })));
+            l.switch(tr("Show beside the clock"), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != Island::Ai) } else { c.bar.order.push(Island::Ai) })));
             l.section(tr("Notifications"));
             l.toggle(tr("Tell me about my limits"), tr("When one is nearly used up, and when it is back"), cfg.ai.warn, |c| c.ai.warn ^= true);
         }
         Page::Feeds => {
             l.section(tr("Weather"));
-            match &cfg.weather.town {
-                Some(t) => l.button(&t.name, &t.region, tr("Remove"), Act::Set(Rc::new(|c| c.weather.town = None))),
-                None => {
-                    l.field(tr("Town"), tr("Weather comes from Open-Meteo once you choose one"), Field::Town, tr("Search for a town"));
-                    for t in st.towns.iter().take(6) {
-                        l.button(&t.name, &t.region, tr("Choose"), Act::Town(t.clone()));
+            l.toggle(tr("Show on the bar"), "", cfg.weather.on, |c| c.weather.on ^= true);
+            if cfg.weather.on {
+                match &cfg.weather.town {
+                    Some(t) => l.button(&t.name, &t.region, tr("Remove"), Act::Set(Rc::new(|c| c.weather.town = None))),
+                    None => {
+                        l.field(tr("Town"), tr("Weather comes from Open-Meteo once you choose one"), Field::Town, tr("Search for a town"));
+                        for t in st.towns.iter().take(6) {
+                            l.button(&t.name, &t.region, tr("Choose"), Act::Town(t.clone()));
+                        }
                     }
                 }
+                l.pick(tr("Units"), "", picks!(cfg.weather.units, weather.units; "°C" => Units::Celsius, "°F" => Units::Fahrenheit));
             }
-            l.pick(tr("Units"), "", picks!(cfg.weather.units, weather.units; "°C" => Units::Celsius, "°F" => Units::Fahrenheit));
             l.section(tr("Calendars"));
             for (i, u) in cfg.feeds.calendars.iter().enumerate() {
                 l.button(
@@ -478,6 +562,7 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Accounts"));
             l.field("GitHub", tr("Shows public contributions of this user"), Field::Github, tr("User name"));
         }
+        Page::Tidy => tidy(l),
         Page::Privacy => {
             l.section(tr("What stays here"));
             l.note(tr("There is no account and no tracking. Notes, codes, clipboard and screen time live in one folder on this PC and are never sent anywhere."));

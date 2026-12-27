@@ -105,11 +105,26 @@ pub enum Island {
     ScreenTime,
     Wallpaper,
     Tray,
+    /// The way to the desktop, always last. `Bar::desktop` switches it, not the order.
+    Desktop,
 }
 
 impl Island {
-    pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper, Island::Tray];
+    pub const ALL: &'static [Island] = &[
+        Island::Status,
+        Island::Pill,
+        Island::Apps,
+        Island::Memory,
+        Island::Cpu,
+        Island::Disk,
+        Island::Network,
+        Island::Ai,
+        Island::Github,
+        Island::ScreenTime,
+        Island::Wallpaper,
+        Island::Tray,
+        Island::Desktop,
+    ];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
@@ -193,6 +208,8 @@ pub struct Bar {
     pub icon_size: f32,
     pub magnify: bool,
     pub memory: bool,
+    /// The slit at the end of the bar that opens onto the desktop.
+    pub desktop: bool,
     pub middle_click_closes: bool,
     pub labels: bool,
     pub disk: DiskShows,
@@ -239,8 +256,16 @@ pub struct Home {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WeatherCfg {
+    /// Off means that nothing is asked for, kept or shown.
+    pub on: bool,
     pub town: Option<Town>,
     pub units: Units,
+}
+impl WeatherCfg {
+    /// Where to get the weather for, if at all.
+    pub fn place(&self) -> Option<&Town> {
+        self.town.as_ref().filter(|_| self.on)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -297,7 +322,11 @@ impl Discord {
     }
     /// The servers to look out for on Do Not Disturb.
     pub fn watched(&self) -> &[String] {
-        if self.only && self.always { &self.servers } else { &[] }
+        if self.only && self.always {
+            &self.servers
+        } else {
+            &[]
+        }
     }
     pub fn switch(&mut self, server: &str) {
         let had = self.servers.len();
@@ -312,6 +341,7 @@ impl Discord {
 #[serde(default)]
 pub struct Games {
     pub step_aside: bool,
+    pub eco: bool,
     pub exes: Vec<String>,
 }
 
@@ -391,6 +421,7 @@ impl Default for Bar {
             icon_size: 26.0,
             magnify: true,
             memory: true,
+            desktop: true,
             middle_click_closes: false,
             labels: true,
             disk: DiskShows::Free,
@@ -409,7 +440,7 @@ impl Default for Home {
 }
 impl Default for WeatherCfg {
     fn default() -> Self {
-        Self { town: None, units: Units::Celsius }
+        Self { on: false, town: None, units: Units::Celsius }
     }
 }
 impl Default for SearchCfg {
@@ -436,7 +467,7 @@ impl Games {
 }
 impl Default for Games {
     fn default() -> Self {
-        Self { step_aside: true, exes: vec![] }
+        Self { step_aside: true, eco: true, exes: vec![] }
     }
 }
 impl Default for Feeds {
@@ -612,6 +643,15 @@ mod tests {
         assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
         c.bar.floating_panels = true;
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn weather_is_off_until_it_is_switched_on() {
+        let old = "[weather]\nunits = \"celsius\"\n[weather.town]\nname = \"Oslo\"\nregion = \"NO\"\nlat = 59.9\nlon = 10.7\n";
+        let c = Config::parse(old);
+        assert!(c.weather.town.is_some() && c.weather.place().is_none());
+        assert!(Config::parse(&old.replacen('\n', "\non = true\n", 1)).weather.place().is_some());
+        assert!(!Config::parse(include_str!("default.toml")).weather.on);
     }
 
     #[test]

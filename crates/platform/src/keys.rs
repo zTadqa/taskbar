@@ -106,7 +106,11 @@ struct Held {
 
 impl Machine {
     fn win_key(&self) -> VIRTUAL_KEY {
-        if self.down[VK_LWIN.0 as usize] { VK_LWIN } else { VK_RWIN }
+        if self.down[VK_LWIN.0 as usize] {
+            VK_LWIN
+        } else {
+            VK_RWIN
+        }
     }
 
     /// Some releases never arrive: after Win+L they go to the lock screen, and a program
@@ -517,11 +521,11 @@ mod tests {
     }
     #[test]
     fn ctrl_f1_once_per_press() {
-        let keys = [(VK_RCONTROL.0,true),(VK_F1.0,true),(VK_F1.0,true),(VK_RCONTROL.0,false),(VK_F1.0,false)];
+        let keys = [(VK_RCONTROL.0, true), (VK_F1.0, true), (VK_F1.0, true), (VK_RCONTROL.0, false), (VK_F1.0, false)];
         let v = run(&mut Machine::default(), &ALL, &keys);
         assert_eq!(v.iter().filter_map(|x| x.key).collect::<Vec<_>>(), [Key::Clean]);
-        assert_eq!(v.iter().map(|x| x.swallow).collect::<Vec<_>>(), [false,true,true,false,true]);
-        assert!(run(&mut Machine::default(), &On {clean:false,..ALL}, &keys).iter().all(|v| !v.swallow && v.key.is_none()));
+        assert_eq!(v.iter().map(|x| x.swallow).collect::<Vec<_>>(), [false, true, true, false, true]);
+        assert!(run(&mut Machine::default(), &On { clean: false, ..ALL }, &keys).iter().all(|v| !v.swallow && v.key.is_none()));
     }
     #[test]
     fn win_alone_opens_start_and_hides_it_from_windows() {

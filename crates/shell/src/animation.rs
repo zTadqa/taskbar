@@ -108,8 +108,7 @@ impl Icons {
                 }
                 icon
             } else {
-                let connected = matches!(b.kind, Kind::Glyph(g) if g::WIFI.contains(&g))
-                    && old.iter().any(|i| i.button.spot == b.spot && i.button.kind == Kind::Glyph(g::OFFLINE));
+                let connected = matches!(b.kind, Kind::Glyph(g) if g::WIFI.contains(&g)) && old.iter().any(|i| i.button.spot == b.spot && i.button.kind == Kind::Glyph(g::OFFLINE));
                 let mut icon = Icon::new(cx, b, k, scroll, &mut row)?;
                 if connected || again && icon.button.kind == Kind::Glyph(g::CHECK) {
                     icon.play(cx.motion, When::Changed)?;

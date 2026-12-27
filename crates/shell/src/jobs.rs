@@ -44,6 +44,9 @@ pub enum Msg {
     Tray(os::tray::Event),
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<(bool, Vec<os::stats::Process>)>),
+    Busy(u64, Vec<os::stats::Process>),
+    Startup(Vec<os::tidy::startup::Entry>, bool),
+    Temp(Option<u64>, Option<u64>),
     Copied(Copied),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
@@ -198,26 +201,61 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
     let k = (BIG as f32 / p.w.max(p.h) as f32).min(1.0);
     Some(Copied {
         picture: Some(Picture { w: p.w, h: p.h, bytes: path.metadata().map_or(0, |m| m.len()), shot }),
-        small: shot.then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
+        small: shot.then(|| p.thumbnail((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
         kind: StashKind::Image(path.to_string_lossy().into_owned()),
     })
 }
 
-/// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.
-pub fn stats(link: &Link) -> Sender<Option<bool>> {
-    let (tx, rx) = channel::<Option<bool>>();
+pub enum Sample {
+    Stats(Option<bool>),
+    Busy(u64),
+}
+
+pub fn stats(link: &Link) -> Sender<Sample> {
+    let (tx, rx) = channel::<Sample>();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
-        while let Ok(mut top) = rx.recv() {
-            while let Ok(t) = rx.try_recv() {
-                top = t;
+        let mut busy = os::stats::Sampler::default();
+        let mut session = 0;
+        while let Ok(first) = rx.recv() {
+            // A widget and the page may be due together. Coalesce each independently.
+            let (mut stats, mut page) = (None, None);
+            for request in std::iter::once(first).chain(rx.try_iter()) {
+                match request {
+                    Sample::Stats(by) => stats = Some(by),
+                    Sample::Busy(id) => page = Some(id),
+                }
             }
-            let now = s.sample();
-            link.send(Msg::Stats(now, top.map(|m| (m, s.top(6, m)))));
+            if let Some(by) = stats {
+                link.send(Msg::Stats(s.sample(), by.map(|m| (m, s.top(6, m)))));
+            }
+            if let Some(id) = page {
+                if id != session {
+                    busy = os::stats::Sampler::default();
+                    session = id;
+                }
+                link.send(Msg::Busy(id, busy.busy()));
+            }
         }
     });
     tx
+}
+
+pub fn startup(link: &Link, change: impl FnOnce() -> os::Result<()> + Send + 'static) {
+    let link = link.clone();
+    thread("startup", move || {
+        let ok = change().is_ok();
+        link.send(Msg::Startup(os::tidy::startup::list(), ok));
+    });
+}
+
+pub fn temp(link: &Link, clear: bool) {
+    let link = link.clone();
+    thread("leftovers", move || {
+        let removed = if clear { os::tidy::temp::run(true) } else { None };
+        link.send(Msg::Temp(os::tidy::temp::run(false), removed));
+    });
 }
 
 static APPS: AtomicU64 = AtomicU64::new(0);
@@ -438,13 +476,15 @@ fn answer(program: &str, args: &[&str], input: &str, good: impl Fn(&str) -> bool
     use std::io::{BufRead, BufReader, Write};
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
     let mut child = Command::new(program)
         .args(args)
         .current_dir(data_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
+        // These are big programs. What the user is doing goes first, and what they start themselves inherits this.
+        .creation_flags(CREATE_NO_WINDOW.0 | BELOW_NORMAL_PRIORITY_CLASS.0)
         .spawn()
         .ok()?;
     let mut stdin = child.stdin.take()?;

@@ -23,6 +23,23 @@ impl Pixels {
     pub fn rgba(&self) -> Vec<u8> {
         self.bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
     }
+    /// Sample between pixels, the way the same picture is read back from disk.
+    pub fn thumbnail(&self, w: u32, h: u32) -> Pixels {
+        let (w, h) = (w.clamp(1, self.w.max(1)), h.clamp(1, self.h.max(1)));
+        if (w, h) == (self.w, self.h) {
+            return self.clone();
+        }
+        let scale = || unsafe {
+            let f = wic()?;
+            let src = f.CreateBitmapFromMemory(self.w, self.h, &GUID_WICPixelFormat32bppPBGRA, self.w * 4, &self.bgra)?;
+            let s = f.CreateBitmapScaler()?;
+            s.Initialize(&src, w, h, WICBitmapInterpolationModeFant)?;
+            let mut bgra = vec![0; w as usize * h as usize * 4];
+            s.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
+            Ok::<_, Error>(Pixels { w, h, bgra })
+        };
+        scale().unwrap_or_else(|_| self.shrink(w, h))
+    }
     /// Shrink by averaging; used for colour extraction and blurring.
     pub fn shrink(&self, w: u32, h: u32) -> Pixels {
         let (w, h) = (w.clamp(1, self.w.max(1)), h.clamp(1, self.h.max(1)));
@@ -289,7 +306,13 @@ mod tests {
             for (i, q) in p.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let (x, y) = (i % 64, i / 64);
                 let d = x.min(y).min(63 - x).min(63 - y);
-                *q = if d == 0 { edge } else if d >= 14 || !gap { [40, 200, 40, 255] } else { [0; 4] };
+                *q = if d == 0 {
+                    edge
+                } else if d >= 14 || !gap {
+                    [40, 200, 40, 255]
+                } else {
+                    [0; 4]
+                };
             }
             trim(p)
         };
@@ -337,6 +360,16 @@ mod tests {
         let t = trim(p);
         assert_eq!((t.w, t.h), (16, 16));
         assert_eq!(t.bgra.as_chunks::<4>().0.iter().filter(|q| q[3] == 255).count(), 8 * 16);
+    }
+    #[test]
+    fn screenshot_stripes() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        // Eight source pixels cover three output pixels, as in a 1920-wide shot shown at 720.
+        let p = Pixels { w: 8, h: 8, bgra: [0, 0, 0, 255, 255, 255, 255, 255].repeat(32) };
+        let small = p.thumbnail(3, 3);
+        let error = |p: &Pixels| [96u8, 128, 159].into_iter().zip(p.bgra.as_chunks::<4>().0.iter()).map(|(a, b)| a.abs_diff(b[0]) as u32).sum::<u32>();
+        assert!(error(&small) < error(&p.shrink(3, 3)));
+        unsafe { CoUninitialize() };
     }
     #[test]
     fn blur_keeps_brightness() {

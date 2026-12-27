@@ -66,6 +66,8 @@ pub enum Menu {
     StartApp(String),
     /// Asks first: many uninstallers do not.
     Uninstall(String),
+    End(String, Vec<smooth_core::tidy::Id>),
+    ClearTemp,
     File(String),
     Bar,
     Power,
@@ -86,10 +88,11 @@ pub enum Page {
     Ai,
     Feeds,
     Privacy,
+    Tidy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::Tidy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,6 +170,24 @@ pub struct MemoryPanel {
     pub front: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum EndTarget {
+    Tray(u32),
+    Background(String, Vec<smooth_core::tidy::Id>),
+}
+
+#[derive(Default)]
+pub struct Tidy {
+    pub session: u64,
+    pub sampled: bool,
+    pub startup: Option<Vec<os::tidy::startup::Entry>>,
+    pub saving: bool,
+    pub measuring: bool,
+    pub clearing: bool,
+    pub temp: Option<u64>,
+    pub removed: Option<u64>,
+}
+
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
@@ -189,7 +210,10 @@ pub enum Act {
     ResetIcon(String),
     CloseApp(String),
     EndTask(String),
-    EndProcess(u32),
+    EndProcess(EndTarget),
+    Startup(smooth_core::tidy::Startup),
+    ClearTemp,
+    PutBack,
     Window(isize),
     CloseWindow(isize),
     Media(os::media::Cmd),
@@ -253,6 +277,10 @@ pub enum Act {
     RemoveSmooth,
     Update,
     ColorPicker,
+    /// Out onto the desktop, or back from it.
+    Desktop,
+    /// Only this app comes back from behind the desktop.
+    Bring(String),
     Quit,
     RestartExplorer,
 }
@@ -400,6 +428,8 @@ pub struct State {
     /// Local time in seconds.
     pub now: i64,
     pub user: String,
+    /// The key of the picture of this account.
+    pub portrait: Option<String>,
 
     pub apps: Vec<os::apps::App>,
     pub wins: Vec<os::wins::Win>,
@@ -407,6 +437,12 @@ pub struct State {
     pub owner: HashMap<isize, String>,
     pub names: HashMap<String, String>,
     pub active: isize,
+    /// What the way to the desktop has put away, from the back to the front.
+    pub hidden: Vec<isize>,
+    /// What stayed behind when only one app was called back.
+    pub left: Vec<isize>,
+    /// The screen where the pointer has opened the slit.
+    pub slit: Option<isize>,
     pub attention: HashSet<isize>,
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
@@ -438,6 +474,7 @@ pub struct State {
     pub cpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
+    pub tidy: Tidy,
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
@@ -505,11 +542,15 @@ impl State {
             accent,
             now,
             user: String::new(),
+            portrait: None,
             apps: vec![],
             wins: vec![],
             owner: Default::default(),
             names: Default::default(),
             active: 0,
+            hidden: vec![],
+            left: vec![],
+            slit: None,
             attention: Default::default(),
             agents: None,
             tasks: vec![],
@@ -537,6 +578,7 @@ impl State {
             cpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
+            tidy: Tidy::default(),
             notes: vec![],
             notes_denied: false,
             toast: None,
@@ -612,11 +654,7 @@ impl State {
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
         let icons = self.icons.borrow();
         // AppsFolder may have no image for a shortcut even when its executable does.
-        let key = if matches!(icons.get(key), Some(None)) && self.bare.borrow().contains(key) {
-            self.icon_target(key).unwrap_or(key)
-        } else {
-            key
-        };
+        let key = if matches!(icons.get(key), Some(None)) && self.bare.borrow().contains(key) { self.icon_target(key).unwrap_or(key) } else { key };
         match icons.get(key) {
             Some(i) => i.clone(),
             None => {
@@ -665,6 +703,32 @@ impl State {
         } else {
             own
         }
+    }
+    /// Everything was put away, and nothing has come since.
+    pub fn on_desktop(&self) -> bool {
+        !self.hidden.is_empty() && self.wins.iter().all(|w| w.minimized)
+    }
+    /// These go behind the desktop, in front of what is still there.
+    pub fn put_away(&mut self, out: Vec<isize>) {
+        let still = |h: &isize| !out.contains(h) && self.wins.iter().any(|w| w.hwnd == *h && w.minimized);
+        self.hidden = std::mem::take(&mut self.left).into_iter().filter(still).collect();
+        self.hidden.extend(out);
+    }
+    /// The windows of one app that come back alone.
+    pub fn call_back(&mut self, id: &str) -> Vec<isize> {
+        let (back, left) = std::mem::take(&mut self.hidden).into_iter().partition(|h| self.owner.get(h).is_some_and(|o| o == id));
+        self.left = left;
+        back
+    }
+    /// The apps that come back, the last used first.
+    pub fn waiting(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = vec![];
+        for id in self.hidden.iter().rev().filter_map(|h| self.owner.get(h)) {
+            if out.len() < 3 && !out.contains(&id.as_str()) {
+                out.push(id);
+            }
+        }
+        out
     }
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
@@ -754,6 +818,23 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_app_comes_back_and_the_others_wait_for_the_next_time() {
+        let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        for (hwnd, app) in [(1, "a"), (2, "b"), (3, "a"), (4, "c")] {
+            st.owner.insert(hwnd, app.into());
+            st.wins.push(os::wins::Win { hwnd, title: app.into(), aumid: app.into(), exe: String::new(), pid: 1, minimized: true, monitor: 1, size: (800, 600) });
+        }
+        st.put_away(vec![1, 2, 3, 4]);
+        assert_eq!(st.call_back("a"), [1, 3]);
+        assert!(!st.on_desktop());
+        // One of the others was opened from the bar in the meantime.
+        st.wins[1].minimized = false;
+        st.put_away(vec![1, 3, 2]);
+        assert_eq!(st.hidden, [4, 1, 3, 2]);
+        assert!(st.left.is_empty());
+    }
     #[test]
     fn missing_shortcut_icon_asks_for_the_executable_only_after_a_miss() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None });

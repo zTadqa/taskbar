@@ -404,16 +404,15 @@ impl<'a> Painter<'a> {
             return;
         }
         let k = self.scale;
-        let (x, y) = (a.x * k + self.base.M31, a.y * k + self.base.M32);
-        let (w, h) = ((a.w * k).ceil() + 2., (a.h * k).ceil() + 2.);
+        let (w, h) = ((a.w * k).ceil(), (a.h * k).ceil());
         // Half a MiB of pixels at most, even across screens at different scales.
         const LIMIT: u32 = 128 * 1024;
         let pixels = (w * h) as u32;
         if pixels > LIMIT {
             return self.text(s, a, t);
         }
-        // The same glyph a fraction of a pixel further along has different edges.
-        let at = rect((x - x.floor()) / k, (y - y.floor()) / k, a.w, a.h);
+        // Put the finished glyph on whole pixels. Every forecast column can share it.
+        let at = rect(0., 0., a.w, a.h);
         let key = (s, t, k, at);
         let mut cache = self.gfx.shared.emoji.borrow_mut();
         let bitmap = if let Some((_, b, _)) = cache.iter().find(|e| e.0 == key) {
@@ -427,7 +426,7 @@ impl<'a> Painter<'a> {
             cache.push((key, b, pixels));
             &cache.last().unwrap().1
         };
-        let to = rect(a.x - at.x, a.y - at.y, w / k, h / k);
+        let to = self.snap(rect(a.x, a.y, w / k, h / k));
         unsafe { self.dc.DrawBitmap(bitmap, Some(&r(to)), 1., D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
     }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
@@ -483,7 +482,10 @@ impl<'a> Painter<'a> {
         let Some(img) = self.upload(b) else { return };
         let k = (a.w / b.w as f32).max(a.h / b.h as f32);
         let (w, h) = (b.w as f32 * k, b.h as f32 * k);
-        let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: a.cx() - w / 2.0, M32: a.cy() - h / 2.0 };
+        // At 1:1 a half-pixel margin turns alternating lines into solid grey. Keep the clip where it is.
+        let to = a.center(w, h);
+        let to = if (k * self.scale - 1.0).abs() < 1e-6 { self.snap(to) } else { to };
+        let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: to.x, M32: to.y };
         unsafe {
             let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
             let bp = D2D1_BRUSH_PROPERTIES { opacity, transform: m };
@@ -517,6 +519,38 @@ impl<'a> Painter<'a> {
     /// The same place on whole pixels of the screen: between two of them everything is blurred.
     fn snap(&self, a: Rect) -> Rect {
         on_pixels(a, (self.base.M31, self.base.M32), self.scale)
+    }
+    /// The whole image inside `a`, out of focus. `solid`: its edges stay full instead of fading out.
+    pub fn image_soft(&self, b: &Bitmap, a: Rect, sigma: f32, solid: bool) {
+        let Some(img) = self.upload(b) else { return };
+        let k = (a.w / b.w as f32).min(a.h / b.h as f32);
+        let to = a.center(b.w as f32 * k, b.h as f32 * k);
+        unsafe {
+            let Ok(soft) = self.dc.CreateEffect(&CLSID_D2D1GaussianBlur) else { return };
+            soft.SetInput(0, &img, true);
+            let set = |at: i32, kind, v: [u8; 4]| soft.SetValue(at as u32, kind, &v);
+            let _ = set(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0, D2D1_PROPERTY_TYPE_FLOAT, (sigma / k).to_ne_bytes());
+            let border = if solid { D2D1_BORDER_MODE_HARD } else { D2D1_BORDER_MODE_SOFT };
+            let _ = set(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0, D2D1_PROPERTY_TYPE_ENUM, border.0.to_ne_bytes());
+            if let Ok(out) = soft.GetOutput() {
+                self.dc.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: to.x, M32: to.y } * self.base));
+                self.dc.DrawImage(&out, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                self.dc.SetTransform(&self.base);
+            }
+        }
+    }
+    /// Draw only inside a rounded rectangle.
+    pub fn rounded(&self, a: Rect, radius: f32, draw: impl FnOnce()) {
+        unsafe {
+            let shape = self.gfx.factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: radius, radiusY: radius });
+            let Some(mask) = shape.ok().and_then(|g| g.cast::<ID2D1Geometry>().ok()) else { return };
+            let mut layer =
+                D2D1_LAYER_PARAMETERS1 { contentBounds: r(a), maskTransform: Matrix3x2::identity(), geometricMask: std::mem::ManuallyDrop::new(Some(mask)), opacity: 1., ..Default::default() };
+            self.dc.PushLayer(&layer, None);
+            std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+            draw();
+            self.dc.PopLayer();
+        }
     }
     /// A still of a compositor transform. The optional mask turns with the drawing.
     pub fn transformed(&self, matrix: Matrix3x2, mask: Option<(Rect, bool)>, draw: impl FnOnce()) {
@@ -605,6 +639,21 @@ impl Drop for Painter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn screenshot_at_125_percent() -> Result<()> {
+        use windows::Win32::System::WinRT::*;
+        unsafe {
+            RoInitialize(RO_INIT_SINGLETHREADED)?;
+            let _queue =
+                CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
+            let gfx = Gfx::new()?;
+            let b = Bitmap::new(450, 250, [0, 0, 0, 255, 255, 255, 255, 255].repeat(225 * 250));
+            let out = gfx.offscreen(480, 280, 1.25, |p| p.image(&b, rect(10., 10., 360., 200.), 18., 1.))?;
+            let row = &out.as_chunks::<4>().0[480 * 100 + 100..][..100];
+            assert!(row.windows(2).all(|p| p[0][0].abs_diff(p[1][0]) > 250));
+            Ok(())
+        }
+    }
     #[test]
     fn pictures_lie_on_whole_pixels() {
         for (x, o, k) in [(10.3, 0.0, 1.25), (7.0, 3.75, 1.5), (0.4, 11.2, 1.0)] {

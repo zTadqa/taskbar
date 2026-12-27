@@ -17,6 +17,10 @@ pub const SLOT: f32 = 44.0;
 /// Corners of the islands, and of the highlight that lies 3 units inside them.
 pub const ROUND: f32 = 14.0;
 const INNER: f32 = 11.0;
+/// The slit onto the desktop, and how wide it opens under the pointer.
+pub const SLIT: f32 = 16.0;
+pub const SLIT_OPEN: f32 = 72.0;
+pub const SLIT_ROUND: f32 = 8.0;
 /// The highlight around every app, whatever the size of its icon.
 const PLACE: f32 = 40.0;
 const FOLDER: f32 = 33.0;
@@ -83,8 +87,6 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.alt = Act::Open(What::Menu(Menu::Bar));
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
-        // Without words on it, it says them when pointed at.
-        s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone());
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
@@ -138,11 +140,10 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Cpu => w("Processor"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
-        Island::Ai => w("AI limits"),
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
-        Island::Status | Island::Apps | Island::Tray => None,
+        Island::Status | Island::Apps | Island::Tray | Island::Ai | Island::Desktop => None,
     }
 }
 
@@ -284,6 +285,107 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
     f.gap(7.0);
 }
 
+/// The limits of the AI accounts, beside the clock.
+fn limits(f: &mut Flow, st: &State) {
+    let c = f.c;
+    let mut any = false;
+    let cfg = &st.cfg.ai;
+    if cfg.detail == Detail::Rings && on_bar(st).next().is_some() {
+        // One small thing, quiet until a limit is nearly used up. The rest is a click away.
+        f.add(30.0, |ui, r| {
+            // The first one is innermost: Claude inside, Codex around it.
+            let all: Vec<_> = on_bar(st).take(3).collect();
+            for (i, (p, w)) in all.iter().rev().enumerate() {
+                let v = w.used / 100.0;
+                let (full, empty) = limit_colors(&c, &p.maker, v);
+                ui.p.ring(r.cx(), r.cy(), 13.4 - 4.7 * i as f32, 2.9, cfg.shown(&p.maker, v), full, empty);
+            }
+        });
+        return;
+    }
+    let mut last = 0;
+    for (p, w) in on_bar(st) {
+        let v = w.used / 100.0;
+        let shown = cfg.shown(&p.maker, v);
+        f.gap(if any { 12.0 } else { 0.0 });
+        any = true;
+        // Said once when it is the same for all of them.
+        if w.length != last && w.length > 0 {
+            f.text(&lasts(w.length), 12.5, 400, c.dim);
+            f.gap(8.0);
+            last = w.length;
+        }
+        let (full, empty) = limit_colors(&c, &p.maker, v);
+        f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, full, empty));
+        f.gap(7.0);
+        if cfg.detail == Detail::Names {
+            f.text(&p.name, 12.5, 400, c.dim);
+            f.gap(5.0);
+        }
+        f.sized(&percent(shown), "88%", 13.0, 600, c.text);
+    }
+    if !any {
+        f.icon(g::BOLT, 14.0, c.dim);
+        f.gap(7.0);
+        f.text(tr("AI limits"), 12.5, 400, c.dim);
+    }
+}
+
+/// From one app in the open slit to the next.
+const STEP: f32 = 22.0;
+
+/// The slit at the end: a slice of the desktop, or the apps that wait while the desktop is out.
+/// Always painted as wide as it opens; the glass shows the middle of it.
+fn slit(ui: &mut Ui) {
+    let (st, a) = (ui.st, ui.p.area());
+    let (out, open) = (st.on_desktop(), st.slit == Some(ui.ctx.monitor));
+    let black = rgb(0x05070b);
+    match &st.wallpaper {
+        Some(b) => ui.p.image(b, a, 0.0, 1.0),
+        None => ui.p.fill(a, 0.0, ui.c.track),
+    }
+    if out {
+        // The same pictures in both places: a column at rest, dealt out in a row as the slit opens.
+        let ids = st.waiting();
+        let n = ids.len() as f32;
+        let (size, card) = (12.0, Drawn::Card(black.alpha(0.78), 5.0));
+        for (i, id) in ids.into_iter().enumerate() {
+            let from = i as f32 - (n - 1.0) / 2.0;
+            let (x, y) = if open { (a.cx() + from * STEP, a.cy() + 1.0) } else { (a.cx(), a.cy() + from * 14.0) };
+            let around = if open { 20.0 } else { size };
+            let at = |s: f32| rect(x - s / 2.0, y - s / 2.0, s, s);
+            let draw = st.icon(id).map_or_else(|| Drawn::Letter(st.app_name(id)), |b| Drawn::Icon(b, 1.0));
+            ui.out.sprites.push(Sprite { key: id.into(), r: at(size), draw, magnify: false });
+            ui.out.sprites.push(Sprite { key: format!("card:{id}"), r: at(around), draw: card.clone(), magnify: false });
+        }
+        if !open {
+            // The apps wait behind it. Last, so it is over the others.
+            let apps = st.waiting().into_iter().filter_map(|id| st.icon(id)).collect();
+            ui.out.sprites.push(Sprite { key: "mist".into(), r: rect(a.cx() - SLIT / 2.0, a.y, SLIT, a.h), draw: Drawn::Mist(st.wallpaper.clone(), apps), magnify: false });
+        }
+    }
+    // It lies deeper than the bar.
+    ui.p.fill_gradient(rect(a.x, a.y, a.w, 11.0), 0.0, &[(0.0, black.alpha(0.55)), (1.0, black.alpha(0.0))], false);
+    let label = tr(if out { "Bring windows back" } else { "Show desktop" });
+    let tip = if out { label } else { tr("Show desktop, hold to peek") };
+    let s = ui.spot(a, label, SLIT_ROUND, Act::Desktop);
+    s.glow = None;
+    s.alt = Act::Open(What::Menu(Menu::Bar));
+    s.tip = Some(tip.into());
+    if out && open {
+        // Only the icon itself: above, below and beside it everything comes back.
+        let ids = st.waiting();
+        let mid = (ids.len() as f32 - 1.0) / 2.0;
+        for (i, id) in ids.into_iter().enumerate() {
+            let name = st.app_name(id);
+            let s = ui.spot(rect(a.cx() + (i as f32 - mid) * STEP - STEP / 2.0, a.cy() - STEP / 2.0, STEP, STEP), &name, SLIT_ROUND, Act::Bring(id.into()));
+            s.glow = None;
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+            s.tip = Some(name);
+        }
+    }
+}
+
 fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
@@ -291,6 +393,13 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Pill => return pill(f, st),
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
+        Island::Desktop => {
+            match &mut f.ui {
+                Some(ui) => slit(ui),
+                None => f.x = SLIT,
+            }
+            return;
+        }
         Island::Status => {
             f.gap(3.0);
             let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
@@ -352,6 +461,13 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.gap(7.0);
                 f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
             });
+            if st.cfg.bar.order.contains(&Island::Ai) {
+                chunk(f, tr("AI limits"), detail(st, Island::Ai), Act::Toggle(What::Widget(Island::Ai)), &mut |f| limits(f, st));
+                if let Some(s) = f.ui.as_mut().and_then(|ui| ui.out.spots.last_mut()).filter(|_| st.cfg.ai.detail == Detail::Rings) {
+                    // Without words on it, it says them when pointed at.
+                    s.tip = Some(s.detail.clone());
+                }
+            }
             f.gap(3.0);
             return;
         }
@@ -406,51 +522,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.gap(4.0);
                 f.sized(&speed(v), "88.8 MB/s", 12.5, 400, c.text);
                 f.gap(if glyph == '↓' { 8.0 } else { 0.0 });
-            }
-        }
-        Island::Ai => {
-            let mut any = false;
-            let cfg = &st.cfg.ai;
-            if cfg.detail == Detail::Rings && on_bar(st).next().is_some() {
-                // One small thing, quiet until a limit is nearly used up. The rest is a click away.
-                f.x = (f.h - 30.0) / 2.0;
-                f.add(30.0, |ui, r| {
-                    // The first one is innermost: Claude inside, Codex around it.
-                    let all: Vec<_> = on_bar(st).take(3).collect();
-                    for (i, (p, w)) in all.iter().rev().enumerate() {
-                        let v = w.used / 100.0;
-                        let (full, empty) = limit_colors(&c, &p.maker, v);
-                        ui.p.ring(r.cx(), r.cy(), 13.4 - 4.7 * i as f32, 2.9, cfg.shown(&p.maker, v), full, empty);
-                    }
-                });
-                f.x += (f.h - 30.0) / 2.0;
-                return;
-            }
-            let mut last = 0;
-            for (p, w) in on_bar(st) {
-                let v = w.used / 100.0;
-                let shown = cfg.shown(&p.maker, v);
-                f.gap(if any { 12.0 } else { 0.0 });
-                any = true;
-                // Said once when it is the same for all of them.
-                if w.length != last && w.length > 0 {
-                    f.text(&lasts(w.length), 12.5, 400, c.dim);
-                    f.gap(8.0);
-                    last = w.length;
-                }
-                let (full, empty) = limit_colors(&c, &p.maker, v);
-                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, full, empty));
-                f.gap(7.0);
-                if cfg.detail == Detail::Names {
-                    f.text(&p.name, 12.5, 400, c.dim);
-                    f.gap(5.0);
-                }
-                f.sized(&percent(shown), "88%", 13.0, 600, c.text);
-            }
-            if !any {
-                f.icon(g::BOLT, 14.0, c.dim);
-                f.gap(7.0);
-                f.text(tr("AI limits"), 12.5, 400, c.dim);
             }
         }
         Island::Github => {

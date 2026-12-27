@@ -400,7 +400,8 @@ impl App {
             }
             None => ((self.gfx.shared.measure(&clips::title(&item), 13.0, 400, None).0 + 62.0).clamp(90.0, 280.0), 44.0),
         };
-        let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+        // The same pixels Overlay::hold will give it on this screen.
+        let (pw, ph) = ((w * scale).round() as u32, (h * scale).round() as u32);
         let (st, monitor) = (&self.st, self.st.monitor);
         let drawn = self.gfx.offscreen(pw, ph, scale, |p| {
             let a = p.area();

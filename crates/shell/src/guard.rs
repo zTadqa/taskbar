@@ -30,6 +30,9 @@ pub fn detach(pid: u32) {
 pub fn watch(pid: u32) {
     let code = unsafe {
         let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            if !running() {
+                smooth_platform::tidy::recover();
+            }
             return taskbar::restore();
         };
         // Holds almost nothing in memory while it waits.
@@ -44,6 +47,7 @@ pub fn watch(pid: u32) {
     // The next copy may be there already. It looks after the taskbar itself.
     if !running() {
         taskbar::restore();
+        smooth_platform::tidy::recover();
     }
     let second = Duration::from_secs(1);
     std::thread::sleep(second * 2);

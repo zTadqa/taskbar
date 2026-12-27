@@ -413,30 +413,45 @@ impl Glass {
         zoom(&self.root, Some(0.93), 1.0, time)
     }
     pub fn pop_out(&self, time: Duration) -> Result<()> {
+        if self.pale(time)? {
+            zoom(&self.root, None, 0.96, time)?;
+        }
+        Ok(())
+    }
+    /// Go out evenly. On the curve of the entrances two thirds would be gone in the first picture, and all there is to
+    /// be seen is a jump.
+    fn pale(&self, time: Duration) -> Result<bool> {
         if time.is_zero() || !self.visible() {
-            return self.hide();
+            self.hide()?;
+            return Ok(false);
         }
         self.visible.set(false);
         self.fade_until.set(Some(Instant::now() + time));
-        fade(&self.root, None, 0.0, time, Duration::ZERO)?;
-        zoom(&self.root, None, 0.96, time)
+        let c = &self.gfx.compositor;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &c.CreateLinearEasingFunction()?)?;
+        a.SetStopBehavior(AnimationStopBehavior::SetToFinalValue)?;
+        a.SetDuration(span(time))?;
+        self.root.StartAnimation(h!("Opacity"), &a)?;
+        Ok(true)
     }
-    /// Open out of something small, `from`, the way a folder does.
+    /// Open out of something small, `from`, the way a folder does. Called back on its way out, it turns round where it is.
     pub fn unfold(&self, from: (f32, f32), small: f32, spring: Option<Spring>, time: Duration) -> Result<()> {
-        self.show()?;
+        let anew = !self.leaving();
+        if anew || spring.is_none() {
+            self.show()?;
+        }
         let Some(s) = spring else { return Ok(()) };
+        self.visible.set(true);
         self.fade_until.set(Some(Instant::now() + time.max(Duration::from_secs_f32(s.settle(0.0005)))));
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
-        fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
-        scale(&self.root, Some(small), 1.0, spring, Duration::ZERO)
+        fade(&self.root, anew.then_some(0.0), 1.0, time, Duration::ZERO)?;
+        scale(&self.root, anew.then_some(small), 1.0, spring, Duration::ZERO)
     }
-    /// And back into it: it is small before it pales.
-    pub fn fold(&self, small: f32, time: Duration) -> Result<()> {
-        self.pop_out(time)?;
-        if self.leaving() {
-            let half = time / 2;
-            fade(&self.root, Some(1.0), 0.0, half, half)?;
-            zoom(&self.root, None, small, time)?;
+    /// And back into it.
+    pub fn fold(&self, small: f32, spring: Option<Spring>, time: Duration) -> Result<()> {
+        if self.pale(time)? {
+            scale(&self.root, None, small, spring, Duration::ZERO)?;
         }
         Ok(())
     }

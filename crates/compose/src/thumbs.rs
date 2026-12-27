@@ -11,11 +11,14 @@ use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows_numerics::Matrix3x2;
 
+#[cfg(test)]
+mod compare;
+
 type Shared = unsafe extern "system" fn(HWND, HWND, u32, *const DWM_THUMBNAIL_PROPERTIES, *mut c_void, *mut *mut c_void, *mut isize) -> HRESULT;
 
 /// Not in the documentation, but what the system's own window switcher is made of. Without it
 /// the pictures still work, only their corners are square.
-fn shared() -> Option<Shared> {
+pub(crate) fn shared() -> Option<Shared> {
     unsafe {
         let f = GetProcAddress(GetModuleHandleW(w!("dwmapi.dll")).ok()?, PCSTR(147 as _))?;
         Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Shared>(f))
@@ -41,7 +44,7 @@ pub const DIM: f32 = 0.72;
 
 struct Pic {
     source: isize,
-    /// The place it was given, and where all of the window would be; what sticks out is cut off.
+    /// The place it was given, and the visual that fills it.
     at: Rect,
     fills: Rect,
     k: f32,
@@ -100,6 +103,10 @@ impl Thumbs {
     }
     /// Let the picture in this tile grow with it, and the others pale.
     pub fn raise(&mut self, tile: Option<(Rect, f32)>, on: Option<Spring>) {
+        if self.shown.is_empty() {
+            self.raised = tile;
+            return;
+        }
         let now = Instant::now();
         if self.raised != tile || on.is_none() && self.shown.iter().any(|p| !p.size.settled(now) || !p.light.settled(now)) {
             self.raised = tile;
@@ -163,28 +170,25 @@ impl Thumbs {
             let _ = DwmGetWindowAttribute(source, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut _ as _, size_of::<RECT>() as u32);
             let _ = DwmGetWindowAttribute(source, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, &mut border as *mut _ as _, size_of::<u32>() as u32);
             let (q, k, part) = picture(size, window, frame, border, at);
-            let whole = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
+            let cut = RECT { left: part.x.floor() as i32, top: part.y as i32, right: part.right().ceil() as i32, bottom: part.bottom().ceil() as i32 };
             if let (Some(f), Some(t)) = (shared(), self.tree()) {
-                const ENABLE_3D: u32 = 0x400_0000;
-                let p = DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | ENABLE_3D,
-                    rcDestination: whole,
-                    rcSource: whole,
-                    opacity: 255,
-                    fVisible: true.into(),
-                    ..Default::default()
+                // DWM filters a reduction. Shrinking a full-size shared visual loses fine lines.
+                let (from, to, q, k, clip) = if k < 1.0 {
+                    let to = RECT { left: 0, top: 0, right: at.w as i32, bottom: at.h as i32 };
+                    (cut, to, at, 1.0, rect(0.0, 0.0, at.w, at.h))
+                } else {
+                    // A tiny window can need magnification and a crop narrower than a pixel.
+                    let whole = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
+                    (whole, whole, q, k, part)
                 };
-                let (mut v, mut id) = (std::ptr::null_mut(), 0isize);
-                if f(win, source, 2, &p, t.dev.as_raw(), &mut v, &mut id).is_ok() && !v.is_null() {
-                    let v = IUnknown::from_raw(v);
-                    if let Ok((page, stage)) = place(t, &v, q, k, part, radius) {
+                if let Some((v, id)) = live(f, t, win, source, from, to) {
+                    if let Ok((page, stage)) = place(t, &v, q, k, clip, radius) {
                         let _ = DwmUnregisterThumbnail(plain);
                         return Some(Pic { source: src, at, fills: q, k, id, page: Some(page), stage: Some(stage), size: Animated::new(1.0), light: Animated::new(1.0) });
                     }
                     let _ = DwmUnregisterThumbnail(id);
                 }
             }
-            let cut = RECT { left: part.x.floor() as i32, top: part.y as i32, right: part.right().ceil() as i32, bottom: part.bottom().ceil() as i32 };
             if DwmUpdateThumbnailProperties(plain, &DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTSOURCE, rcSource: cut, ..Default::default() }).is_err() {
                 let _ = DwmUnregisterThumbnail(plain);
                 return None;
@@ -193,6 +197,25 @@ impl Thumbs {
             p.put();
             Some(p)
         }
+    }
+}
+
+fn live(f: Shared, t: &Tree, win: HWND, source: HWND, from: RECT, to: RECT) -> Option<(IUnknown, isize)> {
+    const ENABLE_3D: u32 = 0x400_0000;
+    let p = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | ENABLE_3D,
+        rcDestination: to,
+        rcSource: from,
+        opacity: 255,
+        fVisible: true.into(),
+        ..Default::default()
+    };
+    let (mut v, mut id) = (std::ptr::null_mut(), 0isize);
+    unsafe {
+        if f(win, source, 2, &p, t.dev.as_raw(), &mut v, &mut id).is_err() || v.is_null() {
+            return None;
+        }
+        Some((IUnknown::from_raw(v), id))
     }
 }
 
@@ -239,7 +262,15 @@ impl Pic {
 }
 
 /// Take a number of the tree to `to`, from where it is and as fast as it moves.
-fn send(dev: &IDCompositionDesktopDevice, a: &mut Animated, now: Instant, to: f32, on: Option<Spring>, run: impl FnOnce(&IDCompositionAnimation) -> Result<()>, put: impl FnOnce(f32) -> Result<()>) -> Result<()> {
+pub(crate) fn send(
+    dev: &IDCompositionDesktopDevice,
+    a: &mut Animated,
+    now: Instant,
+    to: f32,
+    on: Option<Spring>,
+    run: impl FnOnce(&IDCompositionAnimation) -> Result<()>,
+    put: impl FnOnce(f32) -> Result<()>,
+) -> Result<()> {
     if a.target() == to && (on.is_some() || a.settled(now)) {
         return Ok(());
     }

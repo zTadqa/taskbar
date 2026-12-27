@@ -157,6 +157,10 @@ pub enum Drawn {
     /// Name to take a letter from while there is no icon.
     Letter(String),
     Dot(Color),
+    /// Something flat behind a picture, with corners of this radius.
+    Card(Color, f32),
+    /// Misted glass over the desktop: of the apps behind it only their colours come through.
+    Mist(Option<Rc<Bitmap>>, Vec<Rc<Bitmap>>),
     /// The mark of Start.
     Mark,
     /// Start as a folder of what is in it: three apps and, small, the next four.
@@ -173,7 +177,9 @@ impl PartialEq for Drawn {
             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
+            (Drawn::Card(a, x), Drawn::Card(b, y)) => a == b && x == y,
             (Drawn::Mark, Drawn::Mark) => true,
+            (Drawn::Mist(w, a), Drawn::Mist(v, b)) => w.as_ref().map(Rc::as_ptr) == v.as_ref().map(Rc::as_ptr) && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b)),
             (Drawn::Folder(a), Drawn::Folder(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b)),
             _ => false,
         }
@@ -582,6 +588,22 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
+        Drawn::Card(col, q) => p.fill(r, *q, *col),
+        Drawn::Mist(wall, apps) => p.rounded(r, r.w / 2.0, || {
+            let night = smooth_core::color::rgb(0x0b141c);
+            p.fill(r, 0.0, night);
+            if let Some(b) = wall {
+                // As wide as the whole little desktop, of which this is the middle.
+                p.image_soft(b, r.center(r.h * b.w as f32 / b.h as f32, r.h).inset(-4.0, -4.0), 1.6, true);
+            }
+            p.fill(r, 0.0, night.alpha(0.34));
+            let step = 13.5;
+            for (i, b) in apps.iter().enumerate() {
+                let y = (i as f32 - (apps.len() as f32 - 1.0) / 2.0) * step;
+                p.image_soft(b, r.center(16.0, 16.0).offset(0.0, y), 3.2, false);
+            }
+            p.fill_gradient(rect(r.x, r.y, r.w, 11.0), 0.0, &[(0.0, night.alpha(0.55)), (1.0, night.alpha(0.0))], false);
+        }),
         Drawn::Folder(apps) => {
             p.fill(r, r.h * 0.27, c.text.alpha(0.17));
             let place = |a: Rect, i: usize, gap: f32| {

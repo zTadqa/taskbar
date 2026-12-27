@@ -291,6 +291,17 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         Ok((id(show), id(input)))
     }
 }
+/// A window over one screen that only shows something and lets every click through.
+pub fn veil(x: i32, y: i32, w: i32, h: i32) -> Result<isize> {
+    unsafe {
+        let hi = GetModuleHandleW(None)?;
+        let style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let v = CreateWindowExW(style, CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?;
+        let _ = SetLayeredWindowAttributes(v, COLORREF(0), 255, LWA_ALPHA);
+        let _ = SetPropW(v, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
+        Ok(id(v))
+    }
+}
 /// Let the window take clicks in these rounded boxes (`left, top, right, bottom, radius`) only.
 pub fn region(input: isize, boxes: &[(i32, i32, i32, i32, i32)]) {
     unsafe {

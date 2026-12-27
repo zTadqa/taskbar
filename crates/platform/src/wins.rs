@@ -1,5 +1,5 @@
 //! Open windows: which there are, whose they are, and what can be done with them.
-use crate::util::{file_stem, hwnd, id, process_path, reg_keys, reg_text, text};
+use crate::util::{file_stem, hwnd, id, process_path, reg_keys, reg_text, reg_written, text};
 use crate::Post;
 use smooth_core::layout::land;
 use smooth_core::{rect, Rect};
@@ -344,6 +344,30 @@ pub fn minimize(h: isize) {
         }
     }
 }
+/// Minimised windows back where they were, in this order, the last one in front with the keyboard.
+pub fn bring_back(list: &[isize]) {
+    for h in list {
+        let w = hwnd(*h);
+        unsafe {
+            if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_SHOWNOACTIVATE).as_bool() {
+                let _ = PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+            }
+            let _ = SetWindowPos(w, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
+    if let Some(h) = list.last() {
+        front(*h);
+    }
+}
+/// The window that draws the desktop, and its corner.
+pub fn desktop() -> (isize, i32, i32) {
+    unsafe {
+        let h = GetShellWindow();
+        let mut r = RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        (id(h), r.left, r.top)
+    }
+}
 pub fn close(h: isize) {
     unsafe {
         let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
@@ -486,22 +510,26 @@ pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> 
 pub fn game_running() -> bool {
     unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }
 }
+/// A game or a film fills the screen in front: whatever can wait should.
+pub fn engrossed() -> bool {
+    game_running() || fullscreen(foreground()).is_some()
+}
 /// Windows keeps a list of the games it has seen, for its Game Bar and Game Mode. It knows those that come from no shop
 /// and those that fill the screen with an ordinary window. `exe` is a full path in small letters.
 pub fn listed_game(exe: &str) -> bool {
     const LIST: &str = r"System\GameConfigStore\Children";
-    /// A game started for the first time may join the list a moment later, so a no is asked about again.
-    const AGAIN: Duration = Duration::from_secs(5);
-    thread_local!(static LAST: RefCell<(String, bool, Option<Instant>)> = const { RefCell::new((String::new(), false, None)) });
-    if exe.is_empty() {
-        return false;
-    }
-    LAST.with_borrow_mut(|last| {
-        if last.0 != exe || !last.1 && last.2.is_none_or(|t| t.elapsed() > AGAIN) {
-            let yes = reg_keys(HKEY_CURRENT_USER, LIST).iter().any(|k| reg_text(HKEY_CURRENT_USER, &format!("{LIST}\\{k}"), "MatchedExeFullPath").is_some_and(|p| p.to_lowercase() == exe));
-            *last = (exe.into(), yes, Some(Instant::now()));
+    /// Reading the whole list takes milliseconds, so only when a game has joined it, and now and then to be sure.
+    const AGAIN: Duration = Duration::from_secs(60);
+    type Games = (std::collections::HashSet<String>, Option<(u64, Instant)>);
+    thread_local!(static GAMES: RefCell<Games> = RefCell::default());
+    GAMES.with_borrow_mut(|(games, read)| {
+        let written = reg_written(HKEY_CURRENT_USER, LIST);
+        if read.is_none_or(|(w, t)| w != written || t.elapsed() > AGAIN) {
+            let path = |k: &String| reg_text(HKEY_CURRENT_USER, &format!("{LIST}\\{k}"), "MatchedExeFullPath");
+            *games = reg_keys(HKEY_CURRENT_USER, LIST).iter().filter_map(path).map(|p| p.to_lowercase()).collect();
+            *read = Some((written, Instant::now()));
         }
-        last.1
+        !exe.is_empty() && games.contains(exe)
     })
 }
 

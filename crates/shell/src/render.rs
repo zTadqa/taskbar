@@ -4,8 +4,8 @@ use crate::state::*;
 use crate::ui::*;
 use crate::{layout, views};
 use smooth_compose::{Bitmap, Gfx, Painter};
-use smooth_core::button::Button;
 use smooth_core::agents::{Agent, Phase};
+use smooth_core::button::Button;
 use smooth_core::color::{rgb, Color, Palette};
 use smooth_core::config::{Agents, Config, Island};
 use smooth_core::date::Date;
@@ -23,9 +23,9 @@ use smooth_core::{rect, Rect};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
 use std::rc::Rc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::sync::atomic::Ordering::Relaxed;
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
@@ -142,6 +142,17 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             memory(st, name);
             What::Widget(Island::Memory)
         }
+        "settings-tidy" => {
+            use os::tidy::startup::Entry;
+            st.tidy.startup = Some(vec![
+                Entry { name: "Notes".into(), icon: String::new(), switch: Some(smooth_core::tidy::Startup { name: "Notes".into(), folder: false, source: String::new(), bytes: None }) },
+                Entry { name: "Windows Security".into(), icon: String::new(), switch: None },
+            ]);
+            st.tidy.sampled = true;
+            st.tidy.temp = Some(1350 << 20);
+            st.top = vec![os::stats::Process { exe: r"C:\Apps\Dropbox.exe".into(), cpu: 0.08, memory: 684 << 20, targets: vec![] }];
+            What::Settings(Page::Tidy)
+        }
         "home" => What::Home,
         "month" => {
             st.month = true;
@@ -206,7 +217,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             let from = st.notes[0].clone();
             let note = |title: &str, body: &str, app: &str| os::notify::Note { app: app.into(), aumid: app.into(), title: title.into(), body: body.into(), ..from.clone() };
             // Somebody with a face, whatever picture Windows comes with.
-            let ada = os::notify::Note { face: Some(smooth_core::toast::Face { path: r"C:\Windows\Web\Wallpaper\ThemeB\img25.jpg".into(), round: true }), ..note("Ngọc Ánh", "tối nay 8h vào game nha", "MSEdge") };
+            let ada = os::notify::Note {
+                face: Some(smooth_core::toast::Face { path: r"C:\Windows\Web\Wallpaper\ThemeB\img25.jpg".into(), round: true }),
+                ..note("Ngọc Ánh", "tối nay 8h vào game nha", "MSEdge")
+            };
             let long = note(
                 "Nhóm chụp ảnh cuối tuần ở vùng ngoại ô (kênh chung, mọi người đọc giúp)",
                 "Mai cả nhóm gặp ở quán cũ lúc chín giờ, nhớ mang theo máy ảnh, chân máy và pin sạc đầy. Ai tới trễ thì nhắn trước một tiếng để còn đổi cảnh quay.",
@@ -233,6 +247,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Windows(id.into())
         }
         "carried" => What::Carried(61),
+        "slit" | "slit-out" | "slit-rest" => {
+            st.slit = (name != "slit-rest").then_some(1);
+            if name != "slit" {
+                st.wins.iter_mut().for_each(|w| w.minimized = true);
+                st.hidden = st.wins.iter().map(|w| w.hwnd).collect();
+            }
+            return Some(vec![]);
+        }
         "quick" => What::Quick(Quick::Main),
         "tray-quick" | "tray-pins" | "tray-bar" => {
             for (id, label) in [
@@ -341,14 +363,8 @@ fn memory(st: &mut State, name: &str) {
     st.memory.before = after.then_some(before);
     st.memory.freed = after.then_some(before - st.stats.mem_used);
     st.memory.front = "Roblox".into();
-    let apps = [
-        ("Claude", 21 * GB / 10, 700 * MB),
-        ("Microsoft Edge", GB, 300 * MB),
-        ("Codex", 500 * MB, 200 * MB),
-        ("Discord", 250 * MB, 100 * MB),
-        ("Roblox", 140 * MB, 140 * MB),
-    ];
-    st.top = apps.into_iter().map(|(exe, a, b)| os::stats::Process { exe: exe.into(), cpu: 0.0, memory: if after { b } else { a } }).collect();
+    let apps = [("Claude", 21 * GB / 10, 700 * MB), ("Microsoft Edge", GB, 300 * MB), ("Codex", 500 * MB, 200 * MB), ("Discord", 250 * MB, 100 * MB), ("Roblox", 140 * MB, 140 * MB)];
+    st.top = apps.into_iter().map(|(exe, a, b)| os::stats::Process { targets: vec![], exe: exe.into(), cpu: 0.0, memory: if after { b } else { a } }).collect();
     if let Ok(sheet) = os::image::decode(include_bytes!("memory-icons.png"), 0) {
         for (app, icon) in st.top.iter().zip(sheet.bgra.as_chunks::<{ 24 * 24 * 4 }>().0) {
             st.icons.borrow_mut().insert(app.exe.clone(), Some(Bitmap::new(24, 24, icon.to_vec())));
@@ -647,6 +663,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
     cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk];
+    cfg.weather.on = true;
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
@@ -784,7 +801,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
     st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), (r"System32\Taskmgr", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
         .iter()
-        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, memory: p.2 << 20 })
+        .map(|p| os::stats::Process { targets: vec![], exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, memory: p.2 << 20 })
         .collect();
     let utc = os::util::now();
     let note = |id, app: &str, aumid: &str, title: &str, body: &str, ago| os::notify::Note {

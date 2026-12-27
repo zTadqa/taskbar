@@ -20,7 +20,7 @@ written in Rust, drawn by the compositor that Windows itself uses. No browser en
 
 ## What it does
 
-**The bar** has one island per thing: apps, date and weather, memory, processor, disks, network, AI plan limits, GitHub
+**The bar** has one island per thing: apps, date (with the weather, if you switch it on), memory, processor, disks, network, AI plan limits, GitHub
 activity, screen time, wallpaper. Drag islands and apps to reorder them. Icons grow under the pointer, windows show live
 previews that can be dragged to where the window should go, a program that wants you turns amber. It appears on every
 screen, at the bottom or at the top, and always in the middle, whatever is on it. It can hide by itself, always or only
@@ -53,6 +53,9 @@ closer look and draw on it. If you do nothing, it goes away by itself, and is in
 **Start and search** open with the Windows key: apps, Steam games, settings, files, sums, a few words with a meaning
 of their own (`timer 10`, `yt lo-fi`, `gh rust`), and the web. A right click on an app pins it, runs it as administrator, shows where
 its file is, or uninstalls it.
+
+**The slit** at the end of the bar is a glimpse of the desktop. A click puts every window away, another brings them back; hold it
+to look for a moment. Meanwhile the apps wait in it, and a click on one calls back only that one.
 
 **Alt+Tab** shows live windows on the current desktop. **Win+Tab** opens the same view and keeps it open.
 Type to filter, press a number to jump, Delete to close a window. Press Enter to switch or Esc to go back.

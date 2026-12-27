@@ -18,7 +18,9 @@ pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
-    let order = &st.cfg.bar.order;
+    // The limits stand beside the clock, and the way to the desktop is always at the end.
+    let mut order: Vec<_> = st.cfg.bar.order.iter().copied().filter(|i| !matches!(i, Island::Ai | Island::Desktop)).collect();
+    order.extend(st.cfg.bar.desktop.then_some(Island::Desktop));
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
     // Keep the user's position in the order even when all favourite apps are closed.
@@ -34,7 +36,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         }
         // Too tight: apps matter more than the widgets, and those furthest from the pill go first.
         let far = |i: &Item<Island>| order.iter().position(|o| *o == i.kind).unwrap_or(mid).abs_diff(mid);
-        let Some(out) = items.iter().filter(|i| !i.kind.fixed()).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
+        let Some(out) = items.iter().filter(|i| !i.kind.fixed() && i.kind != Island::Desktop).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
         items.retain(|i| i.kind != out);
     }
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
@@ -63,7 +65,12 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         // Panels grow away from the edge.
         (p.kind, rect(p.x, if bottom { line + rest / 2.0 - h } else { line - rest / 2.0 }, p.w, h))
     };
-    placed.into_iter().map(place).collect()
+    let mut out: Vec<_> = placed.into_iter().map(place).collect();
+    if let Some((_, r)) = out.iter_mut().find(|p| p.0 == Island::Desktop && st.slit == Some(ctx.monitor)) {
+        // Only to the right: nothing else moves.
+        r.w = bar::SLIT_OPEN.min(ctx.w - MARGIN - r.x).max(r.w);
+    }
+    out
 }
 
 /// Keep the whole row clear, even when a notification makes the pill taller.
@@ -169,6 +176,25 @@ mod tests {
                     assert!(r.x >= 0.0 && r.right() <= w && r.y >= 0.0 && r.bottom() <= h, "{i:?} {r:?} on {w}x{h}");
                 }
             }
+        }
+    }
+    #[test]
+    fn the_slit_stands_last_and_opens_without_moving_anything() {
+        let sh = shared();
+        for w in [1920.0, 1536.0, 800.0, 540.0] {
+            let (mut ctx, mut st) = screen(w, 900.0);
+            st.cfg.bar.order = vec![Island::Desktop, Island::Ai, Island::Status, Island::Pill, Island::Apps];
+            let rest = islands(&st, &sh, &mut ctx, None);
+            assert!(!rest.iter().any(|i| i.0 == Island::Ai));
+            let slit = rest[rest.len() - 1];
+            assert_eq!((slit.0, slit.1.w, slit.1.y, slit.1.h), (Island::Desktop, bar::SLIT, rest[0].1.y, rest[0].1.h));
+            st.slit = Some(ctx.monitor);
+            let open = islands(&st, &sh, &mut ctx, None);
+            assert_eq!(open[..open.len() - 1], rest[..rest.len() - 1]);
+            let r = open[open.len() - 1].1;
+            assert!(r.x == slit.1.x && r.w >= slit.1.w && r.right() <= (w - MARGIN).max(slit.1.right()));
+            st.cfg.bar.desktop = false;
+            assert!(!islands(&st, &sh, &mut ctx, None).iter().any(|i| i.0 == Island::Desktop));
         }
     }
     #[test]

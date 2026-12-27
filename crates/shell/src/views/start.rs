@@ -64,9 +64,14 @@ pub fn draw(ui: &mut Ui) {
     let name = if st.user.is_empty() { &st.cfg.general.name } else { &st.user };
     let me = foot.cut_left((ui.p.measure(name, 13.0, 600).ceil() + 51.0).min(260.0));
     let pic = rect(me.x, me.cy() - 15.0, 30.0, 30.0);
-    ui.glass(pic, 15.0, Finish::Tint);
-    let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
-    ui.center(&initial, pic, 13.5, 600, c.on_accent);
+    match st.portrait.as_ref().and_then(|p| st.icon(p)) {
+        Some(b) => ui.p.image(&b, pic, 15.0, 1.0),
+        None => {
+            ui.glass(pic, 15.0, Finish::Tint);
+            let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
+            ui.center(&initial, pic, 13.5, 600, c.on_accent);
+        }
+    }
     ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
     ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 19.0, Act::Url("ms-settings:yourinfo".into()));
     for (gl, l, act) in [
@@ -148,6 +153,21 @@ pub fn body(ui: &mut Ui) {
     }
 }
 
+// Only the search card needs more pixels than the tiles. Keep the usual icon until they arrive.
+fn preview(ui: &Ui, id: &str, r: Rect) {
+    if !ui.p.sees(r) {
+        return;
+    }
+    let side = ui.st.icon(id).map_or_else(|| crate::icons::SIZE.load(std::sync::atomic::Ordering::Relaxed) as u32, |b| b.w.max(b.h));
+    if side < (r.w * ui.p.scale).round() as u32 {
+        let key = if ui.st.bare.borrow().contains(id) { ui.st.icon_target(id).unwrap_or(id) } else { id };
+        if let Some(big) = ui.st.icon(&format!("preview:app:{key}")).filter(|p| p.w.max(p.h) > side) {
+            return ui.ink(r, Ink::Picture(Drawn::Icon(big, 1.0)));
+        }
+    }
+    ui.picture_key(id, r);
+}
+
 fn results(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let mut foot = a.cut_bottom(20.0);
@@ -200,6 +220,7 @@ fn results(ui: &mut Ui, mut a: Rect) {
     let pic = side.cut_top(if file { 76.0 } else { 62.0 });
     match &h.icon {
         IconRef::File(p) => ui.picture(&IconRef::File(format!("preview:{p}")), pic.center(110.0, 72.0)),
+        IconRef::App(id) => preview(ui, id, pic.center(58.0, 58.0)),
         i => ui.picture(i, pic.center(58.0, 58.0)),
     }
     side.cut_top(10.0);

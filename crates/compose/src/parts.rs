@@ -186,7 +186,13 @@ impl Plate {
         let a = self.shade;
         [(3.5, 0.16), (1.9, 0.32), (0.9, 0.52)].into_iter().filter(move |_| a > 0.0).map(move |(dy, k)| (dy, rgb(0x040a14).alpha(a * k)))
     }
-    fn attach(&self, visual: &ShapeVisual, geo: &CompositionRoundedRectangleGeometry, shape: &CompositionSpriteShape, scale: f32) -> Result<(Vec<CompositionColorGradientStop>, Vec<CompositionColorBrush>)> {
+    fn attach(
+        &self,
+        visual: &ShapeVisual,
+        geo: &CompositionRoundedRectangleGeometry,
+        shape: &CompositionSpriteShape,
+        scale: f32,
+    ) -> Result<(Vec<CompositionColorGradientStop>, Vec<CompositionColorBrush>)> {
         let c = visual.Compositor()?;
         let mut shadows = vec![];
         for (dy, col) in self.shadow() {

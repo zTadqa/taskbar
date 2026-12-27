@@ -372,7 +372,10 @@ mod tests {
         }
         std::fs::write(shared.join("other.txt"), "x").unwrap();
         // Still in use at first, as after a real uninstall.
-        let held = { use std::os::windows::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).share_mode(1).open(alone.join("smooth.exe")).unwrap() };
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(1).open(alone.join("smooth.exe")).unwrap()
+        };
         vanish(&alone.join("smooth.exe")).unwrap();
         vanish(&shared.join("smooth.exe")).unwrap();
         std::thread::sleep(Duration::from_secs(3));

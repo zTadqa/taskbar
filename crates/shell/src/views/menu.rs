@@ -27,6 +27,14 @@ pub fn question(st: &State, id: &str) -> String {
     };
     tr("Uninstall {}?").replace("{}", &name)
 }
+pub fn end_question(st: &State, exe: &str) -> String {
+    tr("End {}? Unsaved work may be lost.").replace("{}", &st.app_name(exe))
+}
+
+pub fn clear_question() -> &'static str {
+    tr("Clear old files? This cannot be undone.")
+}
+
 fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
     let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false });
     let bad = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: true });
@@ -81,6 +89,15 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             let first = Item { glyph: QUESTION, label: question(st, id), act: Act::None, bad: false };
             vec![Some(first), None, bad(g::DELETE, tr("Uninstall"), Act::Uninstall(id.clone())), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
+        Menu::End(exe, ids) => {
+            let first = Item { glyph: QUESTION, label: end_question(st, exe), act: Act::None, bad: false };
+            let end = Act::EndProcess(EndTarget::Background(exe.clone(), ids.clone()));
+            vec![Some(first), None, bad(g::STOP, tr("End"), end), i(g::CLOSE, tr("Cancel"), Act::None)]
+        }
+        Menu::ClearTemp => {
+            let first = Item { glyph: QUESTION, label: clear_question().into(), act: Act::None, bad: false };
+            vec![Some(first), None, bad(g::DELETE, super::settings::clear_label(), Act::ClearTemp), i(g::CLOSE, tr("Cancel"), Act::None)]
+        }
         Menu::File(path) => {
             vec![i(g::WINDOW, tr("Open"), Act::Url(path.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())), i(g::COPY, tr("Copy the path"), Act::Copy(path.clone()))]
         }
@@ -112,7 +129,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             let (glyph, label) = if st.cfg.bar.tray_pins.contains(key) { (g::UNPIN, tr("Unpin from the bar")) } else { (g::PIN, tr("Pin to the bar")) };
             let mut rows = vec![i(glyph, label, super::quick::toggle_pin(key.clone()))];
             if let Some(pid) = pid {
-                rows.push(bad(g::STOP, tr("End task"), Act::EndProcess(*pid)));
+                rows.push(bad(g::STOP, tr("End task"), Act::EndProcess(EndTarget::Tray(*pid))));
             }
             rows
         }

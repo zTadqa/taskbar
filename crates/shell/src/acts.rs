@@ -50,11 +50,15 @@ impl App {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps | smooth_core::config::Island::Memory))).then_some(at.from);
+                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some()
+                        || matches!(w, What::Widget(smooth_core::config::Island::Apps | smooth_core::config::Island::Memory | smooth_core::config::Island::Ai)))
+                    .then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }
             Act::Close => self.close(true),
+            Act::Desktop => self.desktop(),
+            Act::Bring(id) => self.bring(&id),
 
             Act::App(id) => self.app(&id, at.monitor),
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
@@ -113,8 +117,15 @@ impl App {
                     self.say(tr("Windows did not allow it"), &self.st.app_name(&id));
                 }
             }
-            Act::EndProcess(pid) => {
-                if !wins::end_task(pid) {
+            Act::EndProcess(target) => {
+                let ok = match target {
+                    EndTarget::Tray(pid) => wins::end_task(pid),
+                    EndTarget::Background(exe, ids) => {
+                        self.after(Tick::Busy, 0);
+                        smooth_platform::tidy::end(&exe, &ids)
+                    }
+                };
+                if !ok {
                     self.say(tr("Windows did not allow it"), "");
                 }
             }
@@ -369,6 +380,27 @@ impl App {
                 self.set(|c| c.weather.town = Some(t));
             }
             Act::Set(f) => self.set(|c| f(c)),
+            Act::Startup(entry) => {
+                if !self.st.tidy.saving {
+                    self.st.tidy.saving = true;
+                    jobs::startup(&self.link, move || smooth_platform::tidy::startup::toggle(entry));
+                }
+            }
+            Act::ClearTemp => {
+                if !self.st.tidy.measuring {
+                    self.st.tidy.measuring = true;
+                    self.st.tidy.clearing = true;
+                    jobs::temp(&self.link, true);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::PutBack => {
+                if !self.st.tidy.saving {
+                    self.set(|c| c.games.eco = false);
+                    self.st.tidy.saving = true;
+                    jobs::startup(&self.link, smooth_platform::tidy::startup::restore);
+                }
+            }
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {
                     self.say(tr("That did not work"), &e.message());

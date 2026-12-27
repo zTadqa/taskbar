@@ -16,7 +16,8 @@ pub mod widgets;
 use crate::state::*;
 use crate::ui::{Ctx, Ui};
 use smooth_compose::painter::Shared;
-use smooth_core::color::Palette;
+use smooth_core::color::{Color, Palette};
+use smooth_core::Rect;
 
 /// Parts of the state. A view is painted again only when one of its parts changed.
 pub mod topic {
@@ -47,6 +48,7 @@ pub mod topic {
     pub const PLAYERS: u32 = 1 << 24;
     pub const RAM: u32 = 1 << 25;
     pub const BUTTON: u32 = 1 << 26;
+    pub const SLIT: u32 = 1 << 27;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -69,6 +71,8 @@ pub fn title(st: &State, w: &What) -> String {
         What::Welcome(_) => smooth_core::APP.into(),
         What::Switcher => tr("Switch windows").into(),
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
+        What::Menu(Menu::End(exe, _)) => menu::end_question(st, exe),
+        What::Menu(Menu::ClearTemp) => menu::clear_question().into(),
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
         What::Widget(smooth_core::config::Island::Memory) => memory::summary(st),
@@ -80,19 +84,30 @@ pub fn topics(st: &State, w: &What) -> u32 {
     use smooth_core::config::Island as I;
     use topic::*;
     match w {
-        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | AGENDA | CLOCK | LISTS | match st.pill() {
-            Pill::Volume => SOUND,
-            Pill::Agents | Pill::Toast | Pill::Shot => ICONS,
-            Pill::Media if st.cover.is_none() => ICONS,
-            _ => 0,
-        },
-        What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY | RAM,
+        What::Island(I::Pill) => {
+            PILL | MEDIA
+                | TIMER
+                | NOTES
+                | AGENDA
+                | CLOCK
+                | LISTS
+                | match st.pill() {
+                    Pill::Volume => SOUND,
+                    Pill::Agents | Pill::Toast | Pill::Shot => ICONS,
+                    Pill::Media if st.cover.is_none() => ICONS,
+                    _ => 0,
+                }
+        }
+        What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY | RAM | LIMITS,
+        // The wallpaper is already painted at full width. Only the row of waiting apps changes on hover.
+        What::Island(I::Desktop) => WALL | APPS | if st.on_desktop() { ICONS | SLIT } else { 0 },
+        // Part of the status island.
+        What::Island(I::Ai) => 0,
         What::Island(I::Tray) => TRAY | ICONS,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
         What::Widget(I::Memory) => STATS | ICONS | VIEW | APPS,
         What::Widget(I::Cpu | I::Disk | I::Network) => STATS | ICONS,
-        What::Island(I::Ai) => LIMITS | CLOCK,
         What::Widget(I::Ai) => LIMITS | CLOCK | ICONS,
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
@@ -106,7 +121,7 @@ pub fn topics(st: &State, w: &What) -> u32 {
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Update => UPDATE | VIEW,
         What::Toast(_) => NOTES | ICONS,
-        What::Switcher => VIEW | ICONS | EDIT,
+        What::Switcher => VIEW | ICONS | EDIT | APPS,
         What::Quick(Quick::Main) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER | STATS,
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
         What::Weather => WEATHER,
@@ -159,6 +174,7 @@ pub fn key(st: &State, w: &What) -> Key {
             },
             String::new(),
         ),
+        What::Island(I::Desktop) => ("desktop".into(), String::new()),
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Home => ("home".into(), format!("{:?}", st.tab)),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
@@ -199,8 +215,8 @@ pub fn flows(a: &What, b: &What) -> bool {
     matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some())
 }
 /// A tip that names a colour shows it too.
-fn swatch(t: &str) -> Option<smooth_core::color::Color> {
-    t.starts_with('#').then(|| smooth_core::color::Color::parse(t)).flatten()
+fn swatch(t: &str) -> Option<Color> {
+    t.starts_with('#').then(|| Color::parse(t)).flatten()
 }
 
 /// Only the islands take the optional rim and the light of glossy glass.
@@ -210,13 +226,27 @@ pub fn glass_palette(st: &State, w: &What) -> Palette {
         p.rim.a = 0.0;
         p.sheen = 0.0;
     }
+    if matches!(w, What::Island(smooth_core::config::Island::Desktop)) {
+        // It shows what is behind it, so a line in the colour of the bar tells them apart.
+        p.rim = p.bar.0.alpha(1.0).mix(Color::WHITE, 0.24);
+        p.sheen = 0.0;
+    }
     p
+}
+
+/// The page may be wider than its glass, which then shows the middle of it.
+pub fn page(w: &What, r: Rect) -> Rect {
+    match w {
+        What::Island(smooth_core::config::Island::Desktop) => Rect { w: bar::SLIT_OPEN, ..r },
+        _ => r,
+    }
 }
 
 /// Corner radius of the glass.
 pub fn radius(w: &What, h: f32) -> f32 {
     match w {
         What::Toast(_) | What::Quick(_) => 22.0,
+        What::Island(smooth_core::config::Island::Desktop) => bar::SLIT_ROUND,
         What::Island(_) => bar::ROUND.min(h / 2.0),
         What::Menu(_) => 18.0,
         What::Carried(_) => crate::ui::TILE,
@@ -280,6 +310,21 @@ mod tests {
     fn the_limits_are_painted_again_when_a_logo_arrives() {
         let st = state();
         assert_ne!(topics(&st, &What::Widget(smooth_core::config::Island::Ai)) & topic::ICONS, 0);
+    }
+
+    #[test]
+    fn switching_windows_leaves_the_wallpaper_alone() {
+        let mut st = state();
+        let slit = What::Island(smooth_core::config::Island::Desktop);
+        assert_eq!(topics(&st, &slit) & (topic::VIEW | topic::ICONS | topic::SLIT), 0);
+        st.hidden.push(1);
+        assert_ne!(topics(&st, &slit) & topic::ICONS, 0);
+        assert_ne!(topics(&st, &slit) & topic::SLIT, 0);
+    }
+
+    #[test]
+    fn minimising_a_window_replaces_its_live_picture() {
+        assert_ne!(topics(&state(), &What::Switcher) & topic::APPS, 0);
     }
 
     #[test]

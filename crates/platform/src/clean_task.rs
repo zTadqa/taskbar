@@ -28,7 +28,8 @@ fn directory() -> Result<PathBuf> {
     let mut buf = [0u16; 32768];
     let mut bytes = size_of_val(&buf) as u32;
     unsafe {
-        RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion"), w!("ProgramFilesDir"), RRF_RT_REG_SZ | RRF_NOEXPAND, None, Some(buf.as_mut_ptr().cast()), Some(&mut bytes)).ok()?;
+        RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion"), w!("ProgramFilesDir"), RRF_RT_REG_SZ | RRF_NOEXPAND, None, Some(buf.as_mut_ptr().cast()), Some(&mut bytes))
+            .ok()?;
     }
     let base = String::from_utf16(&buf[..(bytes as usize / 2).saturating_sub(1)]).map_err(|_| E_INVALIDARG)?;
     if !local_path(&base) || fs::symlink_metadata(&base)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -79,8 +80,13 @@ fn task(root: &ITaskFolder) -> Result<IRegisteredTask> {
         action.WorkingDirectory(&mut work)?;
         let dir = directory()?;
         // Older installs used the scheduler's default working directory.
-        if level != TASK_RUNLEVEL_HIGHEST || logon != TASK_LOGON_INTERACTIVE_TOKEN || count != 1
-            || file != dir.join(FILE).to_string_lossy() || args != ARGS || !work.is_empty() && work != dir.to_string_lossy() {
+        if level != TASK_RUNLEVEL_HIGHEST
+            || logon != TASK_LOGON_INTERACTIVE_TOKEN
+            || count != 1
+            || file != dir.join(FILE).to_string_lossy()
+            || args != ARGS
+            || !work.is_empty() && work != dir.to_string_lossy()
+        {
             return Err(E_ACCESSDENIED.into());
         }
         Ok(task)
@@ -126,7 +132,7 @@ pub fn request(install: bool) -> Result<()> {
     util::execute(exe.to_str().ok_or(E_INVALIDARG)?, if install { "--clean-setup" } else { "--clean-remove" }, true, true)
 }
 
-fn user(process: HANDLE) -> Result<String> {
+pub(crate) fn user(process: HANDLE) -> Result<String> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(process, TOKEN_QUERY, &mut token)?;

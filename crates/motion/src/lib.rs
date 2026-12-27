@@ -283,6 +283,15 @@ mod tests {
     }
 
     #[test]
+    fn a_folding_panel_answers_at_once_and_never_jumps() {
+        // Full size to the button it came out of, one picture after another at 60 a second.
+        let s = Motion::default().retreat().unwrap();
+        let at = |i: i32| s.sample(1.0, 0.0, 0.06, i as f32 / 60.0).0;
+        let steps: Vec<f32> = (0..12).map(|i| at(i) - at(i + 1)).collect();
+        assert!(steps[0] > 0.03 && steps.iter().all(|d| *d < 0.12), "{steps:?}");
+    }
+
+    #[test]
     fn interrupting_does_not_jump() {
         let t0 = Instant::now();
         let mut a = Animated::new(0.0);

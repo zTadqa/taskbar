@@ -40,6 +40,15 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
     })
 }
 
+/// Undo records must never be overwritten just because they could not be read.
+pub fn journal<T: DeserializeOwned + Default>(path: &Path) -> std::io::Result<T> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn text<T: Serialize>(value: &T) -> std::io::Result<String> {
     Ok(serde_json::to_string_pretty(value)?)
 }

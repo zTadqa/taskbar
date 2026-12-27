@@ -36,6 +36,7 @@ pub struct Process {
     pub exe: String,
     pub cpu: f32,
     pub memory: u64,
+    pub targets: Vec<smooth_core::tidy::Id>,
 }
 
 #[derive(Default)]
@@ -44,11 +45,11 @@ pub struct Sampler {
     net: Option<(u64, u64, Instant)>,
     /// Idle time and clock of each drive, by its number.
     drives: std::collections::HashMap<u32, (i64, i64)>,
-    per_process: std::collections::HashMap<u32, u64>,
+    per_process: std::collections::HashMap<(u32, u64), u64>,
     process_total: u64,
 }
 
-fn ft(t: FILETIME) -> u64 {
+pub(crate) fn ft(t: FILETIME) -> u64 {
     (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
 }
 fn cpu_times() -> (u64, u64) {
@@ -68,7 +69,11 @@ pub fn memory() -> Option<(u64, u64)> {
 }
 
 /// Get the path from the same handle that is used to measure or trim the process.
-pub(crate) fn processes(access: PROCESS_ACCESS_RIGHTS, mut visit: impl FnMut(u32, HANDLE, String)) -> Result<()> {
+pub(crate) fn processes(access: PROCESS_ACCESS_RIGHTS, visit: impl FnMut(u32, HANDLE, String)) -> Result<()> {
+    tree(access, |_, _| {}, visit)
+}
+
+pub(crate) fn tree(access: PROCESS_ACCESS_RIGHTS, mut parent: impl FnMut(u32, u32), mut visit: impl FnMut(u32, HANDLE, String)) -> Result<()> {
     unsafe {
         let snapshot = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?);
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
@@ -76,6 +81,7 @@ pub(crate) fn processes(access: PROCESS_ACCESS_RIGHTS, mut visit: impl FnMut(u32
         Process32FirstW(*snapshot, &mut e)?;
         loop {
             let pid = e.th32ProcessID;
+            parent(pid, e.th32ParentProcessID);
             if let Some(p) = (pid > 4).then(|| OpenProcess(access, false, pid).ok()).flatten() {
                 let p = Owned::new(p);
                 let mut len = buf.len() as u32;
@@ -146,28 +152,50 @@ impl Sampler {
 
     /// The hungriest programs, processes of one program added together.
     pub fn top(&mut self, n: usize, by_memory: bool) -> Vec<Process> {
+        self.ranked(n, by_memory, None)
+    }
+
+    pub fn busy(&mut self) -> Vec<Process> {
+        let Some(user) = crate::tidy::User::current() else { return vec![] };
+        self.ranked(5, true, Some(user))
+    }
+
+    fn ranked(&mut self, n: usize, by_memory: bool, background: Option<crate::tidy::User>) -> Vec<Process> {
         let mut out: Vec<Process> = vec![];
         let mut seen = std::collections::HashMap::new();
         let (_, total) = cpu_times();
         let dt = total.saturating_sub(self.process_total).max(1);
         let _ = processes(PROCESS_QUERY_LIMITED_INFORMATION, |pid, p, exe| {
+            if background.as_ref().is_some_and(|user| !user.allows(pid, p, &exe)) {
+                return;
+            }
             let memory = process_memory(p, by_memory);
             let (mut a, mut b, mut k, mut u) = Default::default();
-            let _ = unsafe { GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u) };
+            if unsafe { GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u) }.is_err() {
+                return;
+            }
+            let born = ft(a);
             let used = ft(k) + ft(u);
-            let cpu = self.per_process.get(&pid).map_or(0.0, |old| used.saturating_sub(*old) as f32 / dt as f32);
-            seen.insert(pid, used);
-            match out.iter_mut().find(|o| o.exe == exe) {
-                Some(o) => {
-                    o.cpu += cpu;
-                    o.memory += memory;
-                }
-                None => out.push(Process { exe, cpu, memory }),
+            let cpu = self.per_process.get(&(pid, born)).map_or(0.0, |old| used.saturating_sub(*old) as f32 / dt as f32);
+            seen.insert((pid, born), used);
+            let index = out.iter().position(|o| o.exe == exe).unwrap_or_else(|| {
+                out.push(Process { exe, cpu: 0.0, memory: 0, targets: vec![] });
+                out.len() - 1
+            });
+            let app = &mut out[index];
+            app.cpu += cpu;
+            app.memory += memory;
+            if background.is_some() {
+                app.targets.push(smooth_core::tidy::Id { pid, born });
             }
         });
         self.per_process = seen;
         self.process_total = total;
-        if by_memory {
+        if background.is_some() {
+            let load = |p: &Process| (p.cpu / 0.05).max(p.memory as f32 / (512 << 20) as f32);
+            out.retain(|p| load(p) >= 1.0);
+            out.sort_by(|a, b| load(b).total_cmp(&load(a)));
+        } else if by_memory {
             out.sort_by_key(|p| std::cmp::Reverse(p.memory));
         } else {
             out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));

@@ -42,6 +42,7 @@ pub enum Tick {
     Minute,
     Second,
     Stats,
+    Busy,
     Ram,
     AutoClean,
     /// Something the pill shows has run out.
@@ -71,6 +72,10 @@ pub enum Tick {
     /// Icons of what is being started hop again.
     Hop,
     Switcher,
+    /// Has the slit been held long enough to look at the desktop?
+    Peek,
+    /// The next step on the way to the desktop, or back.
+    Desk,
     /// Has the switcher of Windows made way for ours?
     Board,
     Apps,
@@ -150,7 +155,7 @@ pub struct Services {
     /// The servers to look out for.
     pub discord: Sender<Vec<String>>,
     pub light: Sender<power::Cmd>,
-    pub stats: Sender<Option<bool>>,
+    pub stats: Sender<jobs::Sample>,
     pub clips: Sender<()>,
     pub loader: Loader,
 }
@@ -194,12 +199,15 @@ pub struct App {
     agents_at: Option<(u64, std::time::SystemTime)>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
+    pub desk: crate::desk::Desk,
     /// Where it is, on which input window.
     pub pointer: Option<(isize, f32, f32)>,
     /// Where the last event had it, on the desktop.
     pub last: (i32, i32),
     /// Cursor position when the switcher opened; hover selection waits until it moves.
     pub switch_cursor: Option<(i32, i32)>,
+    /// Whose scroll bar is under the pointer.
+    pub rail: Option<(isize, Slot)>,
     /// Parts of a wheel step not used yet.
     pub turned: i32,
     pub grab: crate::input::Grab,
@@ -235,6 +243,7 @@ pub struct App {
     /// We are being told about the mouse over other windows.
     watching: bool,
     pub game: bool,
+    games: os::tidy::Games,
     pub visible: bool,
     pub cleaning: crate::memory::Cleaning,
     listening: bool,
@@ -342,9 +351,11 @@ impl App {
             used_up: HashMap::new(),
             agents_at: None,
             hover: None,
+            desk: Default::default(),
             pointer: None,
             last: (0, 0),
             switch_cursor: None,
+            rail: None,
             turned: 0,
             grab: crate::input::Grab::None,
             focus_tray: false,
@@ -366,6 +377,7 @@ impl App {
             revealed: None,
             watching: false,
             game: false,
+            games: if run.trial || run.hands_off { Default::default() } else { os::tidy::Games::start() },
             visible: true,
             cleaning: crate::memory::Cleaning::new(),
             listening: false,
@@ -573,6 +585,13 @@ impl App {
         let on_bar = bar && self.st.cfg.bar.order.iter().filter(|i| measured(i)).any(|i| self.screens.iter().any(|s| s.side == Side::Here && s.island(*i).is_some()));
         let stats = self.visible && !self.game && (quick || widget.is_some_and(|i| measured(&i)) || on_bar);
         self.memory_demand(bar, stats);
+        let tidy = self.visible && !self.game && self.panel() == Some(&What::Settings(Page::Tidy));
+        if tidy && !self.waiting(Tick::Busy) {
+            self.after(Tick::Busy, 2000);
+        }
+        if !tidy {
+            self.cancel(Tick::Busy);
+        }
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
@@ -637,6 +656,11 @@ impl App {
             }
             Tick::Ram => self.read_memory(),
             Tick::AutoClean => self.auto_clean(None),
+            Tick::Busy => {
+                if self.visible && !self.game && self.panel() == Some(&What::Settings(Page::Tidy)) {
+                    let _ = self.to.stats.send(jobs::Sample::Busy(self.st.tidy.session));
+                }
+            }
             Tick::Stats => {
                 if !self.visible || self.game {
                     return;
@@ -646,7 +670,7 @@ impl App {
                     Some(What::Widget(Island::Cpu)) => Some(false),
                     _ => None,
                 };
-                let _ = self.to.stats.send(top);
+                let _ = self.to.stats.send(jobs::Sample::Stats(top));
             }
             Tick::Pill => {
                 let now = Instant::now();
@@ -703,6 +727,8 @@ impl App {
             Tick::Button => self.edge_button(false),
             Tick::Hop => self.hop(),
             Tick::Switcher => self.open_switcher(),
+            Tick::Peek => self.peek(),
+            Tick::Desk => self.desk_tick(),
             Tick::Apps => {
                 self.apps_at = None;
                 self.refresh_apps();
@@ -729,7 +755,7 @@ impl App {
                 }
             }
             Tick::Weather => {
-                if let Some(t) = &self.st.cfg.weather.town {
+                if let Some(t) = self.st.cfg.weather.place() {
                     jobs::weather(&self.link, t);
                     self.after(Tick::Weather, 30 * 60_000);
                 }
@@ -749,7 +775,7 @@ impl App {
             }
             Tick::Limits => {
                 jobs::limits(&self.link, &self.st.cfg.ai);
-                if !self.game {
+                if !self.game && !wins::engrossed() {
                     jobs::ask_limits(&self.link, &self.st.cfg.ai);
                 }
                 self.after(Tick::Limits, if self.st.cfg.bar.order.contains(&Island::Ai) { 60_000 } else { 600_000 });
@@ -1074,6 +1100,28 @@ impl App {
                 self.relieve();
             }
             Msg::KeptUp(_) => {}
+            Msg::Busy(session, top) => {
+                if session == st.tidy.session && self.shown.panel.as_ref().is_some_and(|p| p.what == What::Settings(Page::Tidy)) {
+                    st.top = top;
+                    st.tidy.sampled = true;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::Startup(rows, ok) => {
+                st.tidy.startup = Some(rows);
+                st.tidy.saving = false;
+                self.dirty |= topic::VIEW;
+                if !ok {
+                    self.say(tr("That did not work"), tr("Starts with Windows"));
+                }
+            }
+            Msg::Temp(remaining, removed) => {
+                st.tidy.temp = remaining;
+                st.tidy.removed = removed;
+                st.tidy.measuring = false;
+                st.tidy.clearing = false;
+                self.dirty |= topic::VIEW;
+            }
             Msg::Stats(s, top) => {
                 let load = smooth_core::memory::percent(s.mem_used, s.mem_total);
                 if st.cfg.bar.memory && load != smooth_core::memory::percent(st.stats.mem_used, st.stats.mem_total) {
@@ -1113,6 +1161,10 @@ impl App {
                 } else if p.is_none() && !new && matches!(icons.get(&k), Some(None)) {
                     // An unsuccessful load leaves the same placeholder on screen.
                     return;
+                }
+                // It is not among the pictures of the list, which come in on their own.
+                if st.portrait.as_ref() == Some(&k) {
+                    self.dirty |= topic::VIEW;
                 }
                 icons.insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
                 drop(icons);
@@ -1191,6 +1243,8 @@ impl App {
                     self.dirty |= topic::SEARCH;
                 }
             }
+            // Switched off while the answer was on its way.
+            Msg::Weather(_) if st.cfg.weather.place().is_none() => {}
             Msg::Weather(w) => match w {
                 Some(w) => {
                     st.weather = Some(w);
@@ -1514,6 +1568,7 @@ impl App {
             self.dirty |= topic::APPS;
         }
         st.attention.retain(|h| owner.contains_key(h));
+        st.hidden.retain(|h| owner.contains_key(h));
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         self.activated();
         if let Some(p) = &self.passing {
@@ -1530,8 +1585,9 @@ impl App {
         let mut covered: Vec<isize> = vec![];
         let was_reached = std::mem::take(&mut self.reached);
         for s in &self.screens {
-            let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st))
-                && !(smooth_core::stash::is_taker(&w.exe) && matches!(wins::coverage(w.hwnd), Some(wins::Cover::Snip(_))));
+            let reaches = |w: &wins::Win| {
+                !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st)) && !(smooth_core::stash::is_taker(&w.exe) && matches!(wins::coverage(w.hwnd), Some(wins::Cover::Snip(_))))
+            };
             // The clipping overlay can itself reach the bar and minimise the window under it.
             let snipping = full == Some(wins::Cover::Snip(s.m.id));
             if matches!(self.st.cfg.bar.hide, Hide::Covered | Hide::Button) && if snipping { was_reached.contains(&s.m.id) } else { self.st.wins.iter().any(reaches) } {
@@ -1547,11 +1603,14 @@ impl App {
             let exe = exe.to_lowercase();
             exe.contains("\\steamapps\\common\\") || self.st.cfg.games.includes(&exe) || wins::listed_game(&exe)
         };
-        let game = self.st.cfg.games.step_aside && !covered.is_empty() && if matches!(full, Some(wins::Cover::Snip(_))) {
-            self.game
-        } else {
-            full.is_some() && self.st.wins.iter().find(|w| w.hwnd == front).is_some_and(|w| known(&w.exe)) || wins::game_running()
-        };
+        let snip = matches!(full, Some(wins::Cover::Snip(_)));
+        let playing = !covered.is_empty() && !snip && (full.is_some() && self.st.wins.iter().find(|w| w.hwnd == front).is_some_and(|w| known(&w.exe)) || wins::game_running());
+        let game = self.st.cfg.games.step_aside && (playing || snip && !covered.is_empty() && self.game);
+        // Step aside controls the bar. EcoQoS uses the same detection even when the bar stays up.
+        if !snip || covered.is_empty() || !self.st.cfg.games.eco {
+            let pid = (self.st.cfg.games.eco && playing && full.is_some()).then(|| wins::pid(util::hwnd(front))).filter(|p| *p > 4);
+            self.games.change(pid);
+        }
         let wanted: Vec<bool> = if self.st.cfg.bar.hide == Hide::Button {
             let d3d = wins::game_running();
             let on = |s: &Overlay| {
@@ -1949,6 +2008,7 @@ impl App {
                 self.st.drafts.insert(Field::Search, TextBox::default());
                 (self.st.results, self.st.selected) = (vec![], 0);
                 self.set_field(Some(Field::Search));
+                self.st.portrait = util::user_picture().map(|p| format!("{}{p}", crate::icons::ME));
                 self.refresh_apps();
                 if self.st.cfg.search.recent {
                     jobs::recent(&self.link);
@@ -1960,8 +2020,13 @@ impl App {
                 self.st.now = util::local_now();
             }
             What::Quick(q) => {
-                self.st.mode = power::mode();
-                self.st.plans = power::plans();
+                if matches!(q, Quick::Main | Quick::Power) {
+                    self.st.mode = power::mode();
+                    // The main page only uses the plan name on machines without power modes.
+                    if *q == Quick::Power || self.st.mode.is_none() {
+                        self.st.plans = power::plans();
+                    }
+                }
                 let _ = self.to.light.send(power::Cmd::Refresh);
                 match q {
                     Quick::Wifi | Quick::Bluetooth => {
@@ -1988,6 +2053,23 @@ impl App {
                 }
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
+            }
+            What::Settings(Page::Tidy) => {
+                self.st.top.clear();
+                let t = &mut self.st.tidy;
+                t.session += 1;
+                t.sampled = false;
+                if !t.saving {
+                    t.startup = None;
+                    t.saving = true;
+                    jobs::startup(&self.link, || Ok(()));
+                }
+                if !t.measuring {
+                    t.measuring = true;
+                    t.removed = None;
+                    jobs::temp(&self.link, false);
+                }
+                self.later(Tick::Busy, 0);
             }
             What::Settings(_) => {
                 self.cleaning.session += 1;
@@ -2024,7 +2106,8 @@ impl App {
         self.soft = false;
         self.switch_cursor = None;
         self.dirty |= topic::VIEW;
-        self.later(Tick::Trim, 5000);
+        // The next opening has to fetch all of it again, so not while panels come and go.
+        self.later(Tick::Trim, 60_000);
         let mine = wins::foreground();
         if back && self.before != 0 && self.screens.iter().any(|s| s.input == mine) && wins::exists(self.before) {
             wins::activate(self.before);
@@ -2390,6 +2473,9 @@ impl App {
             self.take_over();
             self.look_around();
         }
+        if was.games != now.games {
+            self.look_around();
+        }
         if (was.memory.every, was.memory.minutes) != (now.memory.every, now.memory.minutes) {
             self.cleaning.since = Instant::now();
             self.cancel(Tick::AutoClean);
@@ -2397,7 +2483,7 @@ impl App {
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
         }
-        if was.weather.town != now.weather.town {
+        if was.weather.place() != now.weather.place() {
             self.st.weather = None;
             self.st.towns.clear();
             self.later(Tick::Weather, 0);
@@ -2484,6 +2570,7 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.games = Default::default();
         self.screen_time();
         self.save();
         audio::stop_listening();

@@ -5,6 +5,7 @@ mod app;
 mod bench;
 mod button;
 mod clips;
+mod desk;
 mod drop;
 mod guard;
 mod icons;

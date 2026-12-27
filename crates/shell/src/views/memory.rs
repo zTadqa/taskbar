@@ -32,7 +32,11 @@ fn usage(st: &State) -> (String, String) {
         None => {
             let gb = |n: u64| format!("{:.1}", n as f64 / (1u64 << 30) as f64);
             let s = tr("{used} of {total} GB in use").replace("{used}", &gb(used)).replace("{total}", &gb(total));
-            if polish() { s.replace('.', ",") } else { s }
+            if polish() {
+                s.replace('.', ",")
+            } else {
+                s
+            }
         }
     };
     (format!("{p}%"), sub)
@@ -67,7 +71,13 @@ pub fn draw(ui: &mut Ui) {
     let (p, sub) = usage(st);
     let disabled = m.busy || m.prompting;
     let cleaned = m.freed.is_some();
-    let label = if m.busy { tr("Cleaning…") } else if cleaned { tr("Clean again") } else { tr("Clean") };
+    let label = if m.busy {
+        tr("Cleaning…")
+    } else if cleaned {
+        tr("Clean again")
+    } else {
+        tr("Clean")
+    };
     let button = head.cut_right(ui.p.measure(label, 14.0, 600) + 52.0).inset(0.0, 7.5);
     if disabled {
         ui.button(button, None, label, Kind::Normal, Act::None).glow = None;
@@ -159,7 +169,11 @@ fn strip(ui: &mut Ui, r: Rect) {
 }
 
 fn app_height(st: &State) -> f32 {
-    if st.top.is_empty() { 0.0 } else { 10.0 + 38.0 * st.top.len().min(5) as f32 }
+    if st.top.is_empty() {
+        0.0
+    } else {
+        10.0 + 38.0 * st.top.len().min(5) as f32
+    }
 }
 
 pub fn apps(ui: &mut Ui, mut a: Rect) {
@@ -193,8 +207,14 @@ pub fn options(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let m = st.cfg.memory;
     let parts = [
-        (APPS, tr("Apps")), (FILE_CACHE, tr("File cache")), (WRITES, tr("Waiting disk writes")), (REGISTRY, tr("Registry cache")),
-        (COMBINE, tr("Identical pages")), (LOW, tr("Low priority cache")), (STANDBY, tr("All standby cache")), (MODIFIED, tr("Modified pages")),
+        (APPS, tr("Apps")),
+        (FILE_CACHE, tr("File cache")),
+        (WRITES, tr("Waiting disk writes")),
+        (REGISTRY, tr("Registry cache")),
+        (COMBINE, tr("Identical pages")),
+        (LOW, tr("Low priority cache")),
+        (STANDBY, tr("All standby cache")),
+        (MODIFIED, tr("Modified pages")),
     ];
     for pair in parts.as_chunks::<2>().0 {
         for (&(bit, name), r) in pair.iter().zip(a.cut_top(42.0).columns(2, 8.0)) {

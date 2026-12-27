@@ -237,7 +237,16 @@ pub fn run(gfx: &Rc<Gfx>, mut st: State, scale: f32, cores: Option<u32>, busy: u
         }
         b.open_close(open, close, w);
     }
-    // Five seconds after a panel has closed, memory is given back. Most openings come after that.
+    // Pressed again before it is gone.
+    for _ in 0..4 {
+        for (name, rest, w) in [("(rest)", 250, Some(What::Start)), ("(rest)", 50, None), ("call Start back", 250, Some(What::Start)), ("(rest)", 250, None)] {
+            b.time(name, rest, |b| {
+                b.panel(w);
+                b.refresh(topic::VIEW);
+            });
+        }
+    }
+    // A minute after the last panel has closed, memory is given back.
     for (open, close, w) in [
         ("after a rest: Quick settings", "(rest)", What::Quick(Quick::Main)),
         ("after a rest: Start", "(rest)", What::Start),
@@ -403,7 +412,10 @@ pub fn run(gfx: &Rc<Gfx>, mut st: State, scale: f32, cores: Option<u32>, busy: u
         });
     }
 
-    println!("{:<30}{:>7}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>9}{:>8}{:>8}{:>8}{:>8}", "ms on the interface's thread", "first", "median", "worst", "later", "times", "paints", "new", "painting", "ours", "pump50", "pump1", "sumDraw");
+    println!(
+        "{:<30}{:>7}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>9}{:>8}{:>8}{:>8}{:>8}",
+        "ms on the interface's thread", "first", "median", "worst", "later", "times", "paints", "new", "painting", "ours", "pump50", "pump1", "sumDraw"
+    );
     for (name, v) in &b.rows {
         let mut s: Vec<f32> = v.iter().skip((v.len() > 1) as usize).map(|t| t.first).collect();
         s.sort_by(f32::total_cmp);
@@ -411,7 +423,21 @@ pub fn run(gfx: &Rc<Gfx>, mut st: State, scale: f32, cores: Option<u32>, busy: u
         let last = v.last().unwrap();
         let mut hand: Vec<_> = v.iter().skip((v.len() > 1) as usize).map(|t| t.first - t.own).collect();
         hand.sort_by(f32::total_cmp);
-        println!("{name:<30}{:>7.1}{:>8.1}{:>8.1}{:>8.1}{:>8}{:>8}{:>8}{:>9.1}{:>8.1}{:>8.1}{:>8.1}{:>8}", v[0].first, s[s.len() / 2], s[s.len() - 1], max(|t| t.later), v.len(), last.paints, last.made, last.painting, last.own, hand[hand.len() / 2], v[0].first - v[0].own, v.iter().map(|t| t.paints).sum::<u32>());
+        println!(
+            "{name:<30}{:>7.1}{:>8.1}{:>8.1}{:>8.1}{:>8}{:>8}{:>8}{:>9.1}{:>8.1}{:>8.1}{:>8.1}{:>8}",
+            v[0].first,
+            s[s.len() / 2],
+            s[s.len() - 1],
+            max(|t| t.later),
+            v.len(),
+            last.paints,
+            last.made,
+            last.painting,
+            last.own,
+            hand[hand.len() / 2],
+            v[0].first - v[0].own,
+            v.iter().map(|t| t.paints).sum::<u32>()
+        );
     }
 
     println!("\nms for what is asked of Windows and the disk there: first, median, worst of 6");

@@ -104,6 +104,17 @@ pub fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
     }
     out
 }
+/// Changes when a key joins or leaves the ones in there.
+pub fn reg_written(root: HKEY, path: &str) -> u64 {
+    let (mut k, mut t) = (HKEY::default(), FILETIME::default());
+    unsafe {
+        if RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ, &mut k).is_ok() {
+            let _ = RegQueryInfoKeyW(k, None, None, None, None, None, None, None, None, None, None, Some(&mut t));
+            let _ = RegCloseKey(k);
+        }
+    }
+    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
+}
 pub fn reg_text(root: HKEY, path: &str, name: &str) -> Option<String> {
     let b = reg_bytes(root, path, name)?;
     Some(text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()))
@@ -368,6 +379,13 @@ pub fn user_name() -> String {
         }
     }
     std::env::var("USERNAME").unwrap_or_default()
+}
+
+/// The picture of this account, if one was chosen. Its file has another name after every change.
+pub fn user_picture() -> Option<String> {
+    let me = crate::clean_task::user(unsafe { GetCurrentProcess() }).ok()?;
+    let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\{me}");
+    ["Image192", "Image240", "Image448", "Image96"].iter().filter_map(|n| reg_text(HKEY_LOCAL_MACHINE, &key, n)).find(|p| std::path::Path::new(p).is_file())
 }
 
 pub mod session {

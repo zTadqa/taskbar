@@ -134,6 +134,22 @@ fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
         Ok(out)
     }
 }
+/// Include microphones and non-default devices, even when the session is between sounds.
+pub(crate) fn sound_apps() -> Result<Vec<String>> {
+    unsafe {
+        let devices = enumerator()?.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE)?;
+        let mut paths = vec![];
+        for i in 0..devices.GetCount()? {
+            for (_, _, exe) in controls(&devices.Item(i)?)? {
+                if !exe.is_empty() {
+                    paths.push(exe.to_lowercase());
+                }
+            }
+        }
+        Ok(paths)
+    }
+}
+
 fn sessions(d: &IMMDevice) -> Vec<Session> {
     let mut out: Vec<Session> = vec![];
     for (c, v, exe) in controls(d).unwrap_or_default() {

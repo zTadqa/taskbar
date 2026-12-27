@@ -75,6 +75,9 @@ These things move on layers of their own, so that they never have to know about 
 - An island sits in a *carrier* (`compose/play.rs`) that takes it over the edge of the screen and back. All islands set out from the pointer: the delay grows
   with the distance to it, and what is close starts smaller and is damped less, so it swings further. That is why the bar looks fullest where the
   pointer is. A carrier that is called back halfway turns around where it is.
+- Start grows out of its button and goes back into it on a calmer spring. Every panel pales evenly on its way out: on the curve
+  of the entrances most of it would be gone in the first picture, which looks like a dropped frame. Start called back before it is
+  gone turns around where it is, too.
 - An app icon is two visuals. The outer one glides along the bar and grows under the pointer, by an expression; the inner one is squashed by a click
   and hops.
 - The highlight of a button is squeezed, and a round light clipped to the button spreads from the click. It is thrown away afterwards.
@@ -122,6 +125,9 @@ they were away. A change of style drops those islands and rebuilds the visible p
 Long lists are painted in strips sized to the view. Start asks for pictures a strip ahead, but waits for the first
 scroll to paint that strip. Each painted strip remembers which picture belongs to which spot. A picture arriving
 on its own leaves the captions and the rest of the page alone. Icons in the same row share the gradient at the edges.
+
+In Start the handle beside the list stays and can be dragged; its place comes from `handle` and `scrolled` in `surface.rs`, which undo
+each other. Other panels only show for a moment how far they are.
 
 Weather keeps the pixels of a colour glyph at each size, scale and fractional position. The pictures together take
 at most half a MiB of pixels. Changing the font or replacing the device releases them. `Gfx::trim`
@@ -177,6 +183,10 @@ executable path. The input window remembers which window had the keyboard so the
 Light cleaning runs on a worker. Deep cleaning uses a demand-only scheduled task whose protected copy in Program Files
 accepts one decimal byte. The bits select the eight steps in execution order. The exit byte identifies failed steps.
 Smooth measures physical memory on either side. Automatic runs omit the modified and full standby lists.
+
+A program whose working set was emptied fetches it back when it next runs, so an automatic run is felt afterwards. It waits until
+nobody has touched the computer for five seconds, which also keeps it away from a bar that is just coming in, and a light one spares
+every program that has a window. Deep ones cannot: the task takes no list.
 
 ## Keys
 
@@ -243,7 +253,8 @@ The bar reserves its strip as an ordinary app bar, so maximised windows end abov
 With `hide = "button"` nothing of ours lies at the edge, not even an invisible strip: the first click there may belong to a game.
 `smooth_core::button` decides, and the pointer is followed by a copy of raw mouse input (`win::watch_mouse`), asked for only while a
 window covers the bar and no game does. Each move costs a look at where the pointer is; only near the button does it wake anything.
-The input window gets the place of the button after the pointer has rested there for 150 ms, so earlier clicks never pass through us.
+The input window gets the place of the button as soon as the pointer is on it: a button that can be seen takes the click. A drag that
+arrives there stays with the app, and the button is ready 150 ms after it ends.
 A bar that was called back stays until its button is clicked again (`Overlay::called`), also when nothing covered it or a game hid it in between.
 A second copy of the program (`--strip`, gone at once) says where the strip is: Windows hands the rectangle over in shared memory, but only
 between two processes, and the first `Shell_TrayWnd` it finds is our own.

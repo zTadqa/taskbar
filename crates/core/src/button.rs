@@ -1,4 +1,5 @@
-//! Calling the bar back with a click. Until it is ready the whole edge belongs to the app.
+//! Calling the bar back with a click. It can be seen as soon as the pointer is near, so it has to answer as soon as the
+//! pointer is on it. Only a drag that comes along the edge stays with the app.
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14,6 +15,9 @@ pub enum Button {
 /// Long, so that a finger on a trackpad need not aim; the edge beyond it stays with the app.
 pub const WIDTH: f32 = 140.0;
 pub const HEIGHT: f32 = 14.0;
+/// How far from the middle and in from the edge a button that is away hears the pointer.
+pub const CALL: (f32, f32) = (WIDTH + 8.0, 10.0);
+/// After a drag, so that a double click stays with the app.
 const REST: Duration = Duration::from_millis(150);
 
 /// A known game need only reach the bar, provided it is first on this screen.
@@ -30,17 +34,18 @@ impl Button {
         }
         let inside = |w, h| x.abs() < w * 0.5 && y >= 0.0 && y < h;
         let hit = inside(WIDTH, HEIGHT);
-        if !inside(WIDTH + 26.0, 21.0) || self == Away && !inside(WIDTH + 8.0, 10.0) {
+        if !inside(WIDTH + 26.0, 21.0) || self == Away && !inside(CALL.0, CALL.1) {
             return Away;
         }
         if !hit {
             return if self == Away && held { Away } else { Near(None) };
         }
         match self {
-            Armed | Dead => self,
+            Armed => self,
             _ if held => Dead,
             Near(Some(_)) => self,
-            _ => Near(Some(now + REST)),
+            Dead => Near(Some(now + REST)),
+            _ => Near(Some(now)),
         }
     }
 
@@ -81,23 +86,31 @@ mod tests {
         assert_eq!(near.track(84.0, 0.0, false, t), Away);
         assert_eq!(near.track(0.0, 21.0, false, t), Away);
         assert_eq!(near.track(0.0, -1.0, false, t), Away);
-        let rest = near.track(69.0, 13.0, false, t);
-        assert_eq!(rest.arm(t + REST - Duration::from_millis(1)), rest);
-        assert_eq!(rest.arm(t + REST), Armed);
-        assert_eq!(rest.track(0.0, 14.0, false, t).arm(t + REST), near);
+        assert_eq!(near.track(69.0, 13.0, false, t).arm(t), Armed);
+        assert_eq!(Armed.track(0.0, 14.0, false, t), near);
         assert_eq!(Armed.track(71.0, 0.0, false, t), near);
     }
 
     #[test]
-    fn a_drag_or_an_early_click_gives_the_app_every_click_until_we_leave() {
+    fn a_click_right_after_arriving_counts() {
         let t = Instant::now();
-        for start in [Away, Away.track(0.0, 2.0, false, t)] {
-            let mut b = start.track(0.0, 2.0, true, t);
-            for down in [false, true, false] {
-                b = b.track(0.0, 2.0, down, t).arm(t + REST).click();
-                assert_eq!(b, Dead);
-            }
-            assert_eq!(b.track(90.0, 2.0, false, t).track(0.0, 2.0, false, t).arm(t + REST), Armed);
+        for start in [Away, Near(None)] {
+            // What the mouse reports first of the click itself changes nothing.
+            assert_eq!(start.track(0.0, 2.0, false, t).arm(t).track(0.0, 2.0, true, t).arm(t).click(), Up);
+        }
+    }
+
+    #[test]
+    fn a_drag_belongs_to_the_app_and_the_button_is_ready_again_after_it() {
+        let t = Instant::now();
+        for start in [Away, Near(None)] {
+            let dragged = start.track(0.0, 2.0, true, t).arm(t + REST);
+            assert_eq!((dragged, dragged.click()), (Dead, Dead));
+            assert_eq!(dragged.track(9.0, 2.0, true, t).arm(t + REST), Dead);
+            // Without leaving first. A moment later, so that a double click stays with the app.
+            let over = dragged.track(9.0, 2.0, false, t);
+            assert_eq!(over.arm(t + REST - Duration::from_millis(1)).click(), over);
+            assert_eq!(over.track(9.0, 2.0, false, t + REST).arm(t + REST), Armed);
         }
     }
 

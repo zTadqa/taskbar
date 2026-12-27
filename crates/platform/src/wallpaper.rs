@@ -64,6 +64,17 @@ pub fn pixels(p: &Picture, w: u32, h: u32) -> Pixels {
 }
 fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
     let k = (w as f32 / i.w as f32).max(h as f32 / i.h as f32);
+    // Filter before cutting out the middle. Taking every other column loses fine patterns.
+    let smaller;
+    let (i, k) = if k < 1.0 {
+        smaller = i.thumbnail((i.w as f32 * k).round() as u32, (i.h as f32 * k).round() as u32);
+        if (smaller.w, smaller.h) == (w, h) {
+            return smaller;
+        }
+        (&smaller, 1.0)
+    } else {
+        (i, k)
+    };
     let (sw, sh) = ((w as f32 / k) as u32, (h as f32 / k) as u32);
     let (x, y) = ((i.w - sw.min(i.w)) / 2, (i.h - sh.min(i.h)) / 2);
     let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -76,6 +87,15 @@ fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
         }
     }
     Pixels { w, h, bgra: out }
+}
+
+#[test]
+fn the_slit_keeps_both_halves_of_a_stripe() {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+    let p = Pixels { w: 640, h: 360, bgra: [0, 0, 0, 255, 255, 255, 255, 255].repeat(320 * 360) };
+    let small = crop(&p, 320, 180);
+    unsafe { CoUninitialize() };
+    assert!(small.bgra.as_chunks::<4>().0.iter().all(|p| (127..=128).contains(&p[0]) && p[3] == 255));
 }
 
 pub fn set(path: &str) -> bool {

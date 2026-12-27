@@ -47,14 +47,17 @@ impl Memory {
         self.minutes = next(self.minutes, INTERVALS);
     }
     pub fn mask(self, automatic: bool) -> u8 {
-        if automatic { self.parts & QUIET } else { self.parts }
+        if automatic {
+            self.parts & QUIET
+        } else {
+            self.parts
+        }
     }
     pub fn interval(self) -> Duration {
         Duration::from_secs(u64::from(self.minutes) * 60)
     }
     pub fn due(self, now: Instant, last: Option<Instant>, since: Instant, load: Option<u8>) -> bool {
-        self.every && now.duration_since(since) >= self.interval()
-            || self.above && load.is_some_and(|p| p > self.percent) && last.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(300))
+        self.every && now.duration_since(since) >= self.interval() || self.above && load.is_some_and(|p| p > self.percent) && last.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(300))
     }
 }
 
@@ -118,43 +121,43 @@ mod tests {
     #[test]
     fn steps_wrap() {
         let mut m = Memory::default();
-        for expected in [(95,60), (70,120), (80,10), (85,15), (90,30)] {
+        for expected in [(95, 60), (70, 120), (80, 10), (85, 15), (90, 30)] {
             m.step_percent();
             m.step_minutes();
-            assert_eq!((m.percent,m.minutes), expected);
+            assert_eq!((m.percent, m.minutes), expected);
         }
     }
     #[test]
     fn automatic_limits() {
         let t = Instant::now();
-        let mut m = Memory { above:true, ..Default::default() };
-        assert!(!m.due(t,None,t,Some(90)));
-        assert!(m.due(t,None,t,Some(91)));
-        assert!(!m.due(t+Duration::from_secs(299),Some(t),t,Some(99)));
-        assert!(m.due(t+Duration::from_secs(300),Some(t),t,Some(99)));
+        let mut m = Memory { above: true, ..Default::default() };
+        assert!(!m.due(t, None, t, Some(90)));
+        assert!(m.due(t, None, t, Some(91)));
+        assert!(!m.due(t + Duration::from_secs(299), Some(t), t, Some(99)));
+        assert!(m.due(t + Duration::from_secs(300), Some(t), t, Some(99)));
         m.every = true;
-        assert!(!m.due(t+Duration::from_secs(1799),None,t,None));
-        assert!(m.due(t+Duration::from_secs(1800),None,t,None));
+        assert!(!m.due(t + Duration::from_secs(1799), None, t, None));
+        assert!(m.due(t + Duration::from_secs(1800), None, t, None));
     }
     #[test]
     fn strip_leaves_free_space() {
-        assert_eq!(shares(100,60,[10,20].into_iter()),[0.1,0.2,0.,0.,0.,0.3]);
-        assert_eq!(shares(100,50,[25,60,10].into_iter()),[0.25,0.25,0.,0.,0.,0.]);
-        assert_eq!(shares(0,10,[10].into_iter()),[0.;6]);
-        assert_eq!(percent(984,1570),Some(63));
-        assert_eq!(percent(0,0),None);
+        assert_eq!(shares(100, 60, [10, 20].into_iter()), [0.1, 0.2, 0., 0., 0., 0.3]);
+        assert_eq!(shares(100, 50, [25, 60, 10].into_iter()), [0.25, 0.25, 0., 0., 0., 0.]);
+        assert_eq!(shares(0, 10, [10].into_iter()), [0.; 6]);
+        assert_eq!(percent(984, 1570), Some(63));
+        assert_eq!(percent(0, 0), None);
     }
     #[test]
     fn only_one_decimal_byte() {
         let parse = |a: &[&str]| command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         for s in ["", " 1", "+1", "-1", "0x1", "256", "1.0", "1 "] {
-            assert_eq!(parse(&["--clean",s]),Some(Command::Invalid));
+            assert_eq!(parse(&["--clean", s]), Some(Command::Invalid));
         }
-        for a in [&["--clean"][..], &["--clean","1","2"], &["--clean-setup","1"], &["--clean-remove","1"]] {
-            assert_eq!(parse(a),Some(Command::Invalid));
+        for a in [&["--clean"][..], &["--clean", "1", "2"], &["--clean-setup", "1"], &["--clean-remove", "1"]] {
+            assert_eq!(parse(a), Some(Command::Invalid));
         }
-        assert_eq!(parse(&["--clean","255"]),Some(Command::Run(255)));
-        assert_eq!(parse(&["--clean","0"]),Some(Command::Run(0)));
-        assert_eq!(parse(&["--render","memory"]),None);
+        assert_eq!(parse(&["--clean", "255"]), Some(Command::Run(255)));
+        assert_eq!(parse(&["--clean", "0"]), Some(Command::Run(0)));
+        assert_eq!(parse(&["--render", "memory"]), None);
     }
 }

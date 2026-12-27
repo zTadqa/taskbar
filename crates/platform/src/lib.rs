@@ -5,9 +5,9 @@
 pub mod agents;
 pub mod apps;
 pub mod audio;
+pub mod clean;
 pub mod clean_task;
 pub mod clipboard;
-pub mod clean;
 pub mod discord;
 pub mod files;
 pub mod image;
@@ -20,6 +20,7 @@ pub mod privacy;
 pub mod sqlite;
 pub mod stats;
 pub mod taskbar;
+pub mod tidy;
 pub mod tray;
 pub mod util;
 pub mod wallpaper;

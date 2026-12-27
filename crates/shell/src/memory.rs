@@ -8,10 +8,13 @@ use smooth_core::config::Island;
 use smooth_core::i18n::tr;
 use smooth_core::memory::percent;
 use smooth_platform::{clean, clean_task, stats, util, wins};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE};
 use windows::Win32::UI::WindowsAndMessaging::{RemovePropW, SetPropW};
+
+/// Every program fetches its memory back after a cleaning. On its own, one waits until nobody has touched anything for so long.
+const PAUSE: Duration = Duration::from_secs(5);
 
 pub struct Cleaning {
     pub since: Instant,
@@ -29,7 +32,8 @@ impl Cleaning {
 enum Work {
     Setup(u8),
     Remove,
-    Light(Option<String>),
+    /// Only this program, or all but these.
+    Light(Option<String>, Vec<String>),
     Deep(u8),
 }
 
@@ -58,7 +62,7 @@ impl Outcome {
     }
 
     fn perform(mut self, work: Work, prompt: bool) -> Self {
-        if self.quiet && (wins::game_running() || wins::fullscreen(wins::foreground()).is_some()) {
+        if self.quiet && wins::engrossed() {
             return self;
         }
         if prompt {
@@ -67,11 +71,7 @@ impl Outcome {
             if !setup || !clean_task::installed() {
                 if let Err(e) = clean_task::request(setup) {
                     self.installed = Some(clean_task::installed());
-                    self.notice = if e.code() == ERROR_CANCELLED.to_hresult() {
-                        tr("Permission declined")
-                    } else {
-                        tr("Could not change deep cleaning")
-                    };
+                    self.notice = if e.code() == ERROR_CANCELLED.to_hresult() { tr("Permission declined") } else { tr("Could not change deep cleaning") };
                     return self;
                 }
             }
@@ -87,7 +87,13 @@ impl Outcome {
         }
         let before = stats::memory();
         self.notice = match work {
-            Work::Light(exe) => if clean::light(exe.as_deref()) { "" } else { tr("Could not clean every app") },
+            Work::Light(exe, spare) => {
+                if clean::light(exe.as_deref(), &spare) {
+                    ""
+                } else {
+                    tr("Could not clean every app")
+                }
+            }
             Work::Deep(mask) => match clean_task::run(mask) {
                 Ok(0) => "",
                 Ok(_) => tr("Some parts failed"),
@@ -147,7 +153,8 @@ impl App {
             self.cancel(Tick::Ram);
         }
         if bar && self.st.cfg.memory.every && !self.st.memory.busy {
-            self.at(Tick::AutoClean, self.cleaning.since + self.st.cfg.memory.interval());
+            // Long due when the bar comes back. Not at once, or it would stutter on its way in.
+            self.at(Tick::AutoClean, (self.cleaning.since + self.st.cfg.memory.interval()).max(Instant::now() + PAUSE));
         } else {
             self.cancel(Tick::AutoClean);
         }
@@ -171,8 +178,10 @@ impl App {
 
     pub fn auto_clean(&mut self, load: Option<u8>) {
         let now = Instant::now();
-        if self.visible && !self.game && !self.st.memory.busy && self.screens.iter().any(|s| s.side == Side::Here)
-            && self.st.cfg.memory.due(now, self.cleaning.last, self.cleaning.since, load) {
+        if self.visible && !self.game && !self.st.memory.busy && self.screens.iter().any(|s| s.side == Side::Here) && self.st.cfg.memory.due(now, self.cleaning.last, self.cleaning.since, load) {
+            if (util::idle_seconds() as u64) < PAUSE.as_secs() {
+                return self.at(Tick::AutoClean, now + PAUSE);
+            }
             self.cleaning.last = Some(now);
             self.cleaning.since = now;
             self.cancel(Tick::AutoClean);
@@ -219,7 +228,9 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
         } else {
-            self.start_clean(Work::Light(exe), false, automatic);
+            // The user turns to what has a window next, and should not have to wait for it.
+            let spare = if automatic { self.st.wins.iter().map(|w| w.exe.to_lowercase()).collect() } else { vec![] };
+            self.start_clean(Work::Light(exe, spare), false, automatic);
         }
     }
 
