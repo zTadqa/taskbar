@@ -34,7 +34,9 @@ pub(super) fn sample(gfx: &Rc<Gfx>, st: &mut State, n: usize) -> Result<()> {
         let image = wallpaper(index);
         let mut blur = image.thumbnail(480, 282);
         blur.blur(11);
-        d.images.insert(index, Art { sharp: Bitmap::new(image.w, image.h, image.bgra), soft: Bitmap::new(blur.w, blur.h, blur.bgra) });
+        let mut clear = image.thumbnail(960, 564);
+        clear.blur(3);
+        d.images.insert(index, Art { large: Some((Bitmap::new(image.w, image.h, image.bgra), Bitmap::new(clear.w, clear.h, clear.bgra))), soft: Bitmap::new(blur.w, blur.h, blur.bgra) });
     }
     for a in &st.apps {
         let icon = if let Some(b) = demo_icon(gfx, st, &a.id) {
@@ -53,7 +55,7 @@ pub(super) fn sample(gfx: &Rc<Gfx>, st: &mut State, n: usize) -> Result<()> {
 
 pub(super) fn render(gfx: &Rc<Gfx>, st: &mut State, n: usize, scale: f32) -> Result<Pixels> {
     sample(gfx, st, n)?;
-    let ctx = Ctx { monitor: 1, apps: 0, w: 1536., h: 902. + layout::STRIP + 32. };
+    let ctx = Ctx { monitor: 1, apps: 0, w: 1536., h: 902. + 32. };
     let stage = rect(0., 0., ctx.w, 902.);
     let f = smooth_core::fold::fold(stage, n, st.desktops.shown, None, false);
     let mut leaves = vec![];
@@ -77,9 +79,6 @@ pub(super) fn render(gfx: &Rc<Gfx>, st: &mut State, n: usize, scale: f32) -> Res
                 p.stroke(r.offset(0., y).inset(-d, -d), rad + d, 2. * d, col.alpha(col.a * (1. - t) * 0.15));
             }
         };
-        for r in f.leaves.iter().map(|l| l.bounds(stage)).chain([f.sheet]) {
-            shadow(p, r, 20., 36., 18., rgb(0x010616).alpha(if st.pal.dark { 0.48 } else { 0.22 }));
-        }
         for (l, b) in f.leaves.iter().zip(leaves) {
             let r = l.face;
             let (x, y) = (stage.cx() / EYE, stage.cy() / EYE);

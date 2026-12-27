@@ -117,6 +117,10 @@ pub fn beside_the_bar(st: &State, ctx: Ctx) -> Rect {
     let top = if st.cfg.bar.edge == Edge::Top { STRIP } else { 0.0 };
     rect(0.0, top + AIR, ctx.w, (ctx.h - STRIP - 2.0 * AIR).max(1.0))
 }
+/// Win+Tab has the screen to itself. The bar steps aside for it.
+pub fn stage(ctx: Ctx) -> Rect {
+    rect(0.0, AIR, ctx.w, (ctx.h - 2.0 * AIR).max(1.0))
+}
 pub fn switcher(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
     if st.switch_mode == crate::state::SwitchMode::WinTab {
         return crate::views::fold::layout(st, ctx, false).sheet;
@@ -137,13 +141,13 @@ mod tests {
         (Ctx { apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
     }
     #[test]
-    fn every_fold_clears_either_edge_even_with_a_leaf_open_under_the_pointer() {
+    fn every_fold_stays_on_the_screen_even_with_a_leaf_open_under_the_pointer() {
         for (w, h) in [(800., 480.), (1280., 720.), (1536., 960.), (1920., 1080.), (3440., 1440.)] {
             let (ctx, mut st) = screen(w, h);
             st.switch_mode = crate::state::SwitchMode::WinTab;
             for edge in [Edge::Top, Edge::Bottom] {
                 st.cfg.bar.edge = edge;
-                let stage = beside_the_bar(&st, ctx);
+                let stage = stage(ctx);
                 for n in [1, 2, 4, 9] {
                     st.desktops.list.resize_with(n, Default::default);
                     for i in 0..n {

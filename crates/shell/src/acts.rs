@@ -33,6 +33,7 @@ impl App {
         match a {
             Act::Browse(i) | Act::NextHit(i) => self.browse(i),
             Act::GoDesktop => self.go_desktop(None, false),
+            Act::RenameDesktop => self.rename_desktop(),
             Act::NewDesktop => self.go_desktop(None, true),
             Act::None | Act::Slide(_) => {}
             Act::Memory(a) => self.memory_action(a),
@@ -576,6 +577,7 @@ impl App {
         };
         match f {
             Field::Search | Field::Filter | Field::Clips => {}
+            Field::DeskName => self.set_field(Some(Field::Filter)),
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 let Some(e) = quickadd::parse(&text, today) else { return };
@@ -657,6 +659,7 @@ impl App {
         let Some(f) = self.st.field else { return };
         let t = self.st.draft(f).trim().to_string();
         match f {
+            Field::DeskName => self.renamed(),
             Field::Name => self.set(|c| c.general.name = t),
             Field::Font => self.set(|c| c.look.font = t),
             Field::Github => {

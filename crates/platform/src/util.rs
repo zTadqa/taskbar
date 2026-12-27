@@ -315,6 +315,10 @@ pub fn keeps_up(time: std::time::Duration) -> bool {
 fn smooth(waits: &[f32], limit: f32) -> bool {
     waits.iter().filter(|w| **w > limit).count() * 3 <= waits.len()
 }
+/// Wait until the window manager has drawn what has been asked of it so far.
+pub fn next_frame() {
+    let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+}
 /// Somebody sits at another computer and gets this screen as a film.
 pub fn remote() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};

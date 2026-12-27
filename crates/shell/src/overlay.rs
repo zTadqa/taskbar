@@ -185,6 +185,7 @@ pub struct Overlay {
     shot_flight: Option<ContainerVisual>,
     /// What is being dragged out of the stash.
     held: Option<Held>,
+    tab: Option<Tab>,
     region: Vec<(i32, i32, i32, i32, i32)>,
     pub side: Side,
     pub button: Option<Button>,
@@ -206,7 +207,114 @@ pub struct Overlay {
     spare_veil: Option<isize>,
 }
 
+/// A window on the pointer in Win+Tab. Live pictures cover everything in the window that shows, so it hangs in the one that
+/// listens, which is above them. It is there only during the drag.
+struct Tab {
+    target: DesktopWindowTarget,
+    visual: ContainerVisual,
+    card: Layer,
+    /// Where the pointer is. The card is a little behind, and hangs askew by as much.
+    lead: CompositionPropertySet,
+    bin: Layer,
+    over: Over,
+    from: (f32, f32),
+    until: Option<Instant>,
+}
+/// What the carried window would be dropped on.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Over {
+    Nothing,
+    Desktop,
+    Bin,
+}
+/// The pointer holds it by its icon.
+const GRIP: (f32, f32) = (27.0, 26.0);
+impl Drop for Tab {
+    fn drop(&mut self) {
+        let _ = self.target.Close();
+    }
+}
+
 impl Overlay {
+    pub fn pick_tab(&mut self, st: &State, motion: Motion, w: &smooth_platform::wins::Win, x: f32, y: f32) -> Result<()> {
+        // One window has room for one target.
+        self.tab = None;
+        let k = self.scale;
+        let wide = views::fold::held_width(self.gfx.shared.measure(&w.title, 14.5, 600, None).0.ceil() + 2.0);
+        let c = &self.gfx.compositor;
+        let (visual, card) = (c.CreateContainerVisual()?, self.gfx.layer()?);
+        card.paint(wide, views::fold::HELD, k, |p| views::fold::held(&crate::ui::Ui::new(p, st, self.ctx), w))?;
+        crate::rack::shadow(&card.visual, k, 18.0, 8.0, smooth_core::color::rgb(0x020618).alpha(0.5))?;
+        card.visual.SetCenterPoint(windows_numerics::Vector3 { X: GRIP.0 * k, Y: GRIP.1 * k, Z: 0.0 })?;
+        visual.Children()?.InsertAtTop(&card.visual)?;
+        let (root, bin, place) = (c.CreateContainerVisual()?, self.gfx.layer()?, views::fold::bin(st, self.ctx));
+        bin.paint(place.w, place.h, k, |p| views::fold::draw_bin(p, st, false))?;
+        crate::rack::shadow(&bin.visual, k, 18.0, 8.0, smooth_core::color::rgb(0x020618).alpha(0.4))?;
+        bin.visual.SetCenterPoint(windows_numerics::Vector3 { X: place.w * k / 2.0, Y: place.h * k / 2.0, Z: 0.0 })?;
+        let (bx, by) = ((place.x * k).round(), (place.y * k).round());
+        bin.visual.SetOffset(windows_numerics::Vector3 { X: bx, Y: by, Z: 0.0 })?;
+        root.Children()?.InsertAtTop(&bin.visual)?;
+        root.Children()?.InsertAtTop(&visual)?;
+        if !motion.reduced {
+            smooth_compose::glass::go(&bin.visual, h!("Offset.Y"), Some(by + 60.0 * k), by, motion.panel(), Duration::ZERO)?;
+            smooth_compose::glass::fade(&bin.visual, Some(0.0), 1.0, motion.popover(), Duration::ZERO)?;
+        }
+        let (px, py) = (((x - GRIP.0) * k).round(), ((y - GRIP.1) * k).round());
+        visual.SetOffset(windows_numerics::Vector3 { X: px, Y: py, Z: 0.0 })?;
+        let lead = c.CreatePropertySet()?;
+        lead.InsertScalar(h!("x"), px)?;
+        lead.InsertScalar(h!("y"), py)?;
+        if !motion.reduced {
+            let lean = c.CreateExpressionAnimationWithExpression(h!("Clamp((v.Offset.Y - p.y + (p.x - v.Offset.X) * 0.7) * s, -0.2, 0.2)"))?;
+            lean.SetReferenceParameter(h!("v"), &visual)?;
+            lean.SetReferenceParameter(h!("p"), &lead)?;
+            lean.SetScalarParameter(h!("s"), 0.006 / k)?;
+            card.visual.StartAnimation(h!("RotationAngle"), &lean)?;
+        }
+        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(self.input), true)? };
+        target.SetRoot(&root)?;
+        smooth_compose::glass::scale(&card.visual, Some(if motion.reduced { 1.0 } else { 0.55 }), 1.0, motion.bounce(), Duration::ZERO)?;
+        self.tab = Some(Tab { target, visual, card, lead, bin, over: Over::Nothing, from: (x, y), until: None });
+        Ok(())
+    }
+    pub fn carry_tab(&mut self, st: &State, motion: Motion, x: f32, y: f32, over: Over) -> Result<()> {
+        let k = self.scale;
+        let Some(t) = &mut self.tab else { return Ok(()) };
+        let (px, py) = (((x - GRIP.0) * k).round(), ((y - GRIP.1) * k).round());
+        t.lead.InsertScalar(h!("x"), px)?;
+        t.lead.InsertScalar(h!("y"), py)?;
+        smooth_compose::parts::glide(&t.visual, px, py, motion.carry())?;
+        if t.over != over {
+            let (hot, was) = (over == Over::Bin, t.over == Over::Bin);
+            t.over = over;
+            let size = match over {
+                Over::Nothing => 1.0,
+                Over::Desktop => 0.8,
+                Over::Bin => 0.5,
+            };
+            smooth_compose::glass::scale(&t.card.visual, None, size, motion.pop(), Duration::ZERO)?;
+            if hot != was {
+                let place = views::fold::bin(st, self.ctx);
+                t.bin.paint(place.w, place.h, k, |p| views::fold::draw_bin(p, st, hot))?;
+                smooth_compose::glass::scale(&t.bin.visual, None, if hot { 1.12 } else { 1.0 }, motion.pop(), Duration::ZERO)?;
+            }
+        }
+        Ok(())
+    }
+    /// It shrinks into the desktop it goes to, or back to where it came from.
+    pub fn land_tab(&mut self, motion: Motion, to: Option<(f32, f32)>) -> Result<()> {
+        let k = self.scale;
+        let Some(t) = &mut self.tab else { return Ok(()) };
+        let (x, y) = to.unwrap_or(t.from);
+        let time = motion.popover();
+        smooth_compose::parts::glide(&t.visual, ((x - GRIP.0) * k).round(), ((y - GRIP.1) * k).round(), motion.follow())?;
+        smooth_compose::glass::zoom(&t.card.visual, None, 0.4, time)?;
+        smooth_compose::glass::fade(&t.visual, None, 0.0, time, Duration::ZERO)?;
+        smooth_compose::glass::fade(&t.bin.visual, None, 0.0, time, Duration::ZERO)?;
+        t.until = Some(Instant::now() + time);
+        Ok(())
+    }
+
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor) -> Result<Overlay> {
         let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
         Self::inside(gfx, st, m, show, input).inspect_err(|_| {
@@ -262,6 +370,7 @@ impl Overlay {
             fading_drags: vec![],
             shot_flight: None,
             held: None,
+            tab: None,
             region: vec![],
             side: Side::Here,
             button: None,
@@ -339,6 +448,9 @@ impl Overlay {
         Ok(())
     }
 
+    pub fn rough(&self) -> bool {
+        self.rack.as_ref().or(self.ready.as_ref()).is_some_and(|r| r.rough)
+    }
     pub fn prepare_fold(&mut self, st: &State, motion: Motion) {
         self.ready = None;
         if self.rack.is_none() && st.cfg.general.win_tab {
@@ -519,12 +631,19 @@ impl Overlay {
             }
             self.rack.as_mut().unwrap().place(&cx, dirty, entering, false)?;
         } else if let Some(rack) = &mut self.rack {
+            let (wait, time) = match self.landing {
+                // Windows puts its own picture over everything while it makes a desktop. Coming back after that would only flicker.
+                Some(DesktopLanding::New) => (0, 0),
+                // It changes the wallpaper a little after the desktop. Until then the sheet stands in for it.
+                Some(_) if !st.desktops.here() => (170, 210),
+                _ => (0, 210),
+            };
             let unfold = match self.landing {
                 Some(DesktopLanding::New) => false,
                 Some(_) => true,
                 None => st.desktops.here(),
             };
-            rack.close(self.scale, unfold)?;
+            rack.close(self.scale, unfold, Duration::from_millis(wait), Duration::from_millis(time))?;
         }
         let mut recalled = false;
         let slots = [(&mut self.pop, floating(&panel, false), edge), (&mut self.sheet, floating(&panel, true), (0.5, 0.5)), (&mut self.menu, menu, (0.0, 0.0)), (&mut self.tip, tip, edge)];
@@ -580,7 +699,7 @@ impl Overlay {
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
                     if s.what == What::Switcher && (self.rack.is_some() || motion.reduced) {
-                        s.glass.fade_out(Duration::from_millis(95))?;
+                        s.glass.fade_out(if self.landing == Some(DesktopLanding::New) { Duration::ZERO } else { Duration::from_millis(95) })?;
                     } else if s.what == What::Start {
                         s.glass.fold(SMALL, motion.retreat(), motion.popover())?;
                     } else {
@@ -629,7 +748,9 @@ impl Overlay {
     }
 
     fn button_view(&mut self, st: &State, motion: Motion) -> Result<()> {
-        let b = self.button.unwrap_or_default();
+        // Win+Tab has the screen to itself.
+        let alone = st.switch_mode == SwitchMode::WinTab && st.monitor == self.m.id;
+        let b = self.button.filter(|_| !alone).unwrap_or_default();
         let out = b != Button::Away;
         if out && self.handle.is_none() {
             let h = Handle::new(&self.gfx, st, self.ctx, self.scale, &self.style)?;
@@ -844,16 +965,31 @@ impl Overlay {
         Ok(self.stack.is_some())
     }
 
+    /// Leave only the wallpaper of this desktop, ahead of a new one.
+    pub fn step_back(&mut self, time: Duration) {
+        if let (Some(rack), Some(s)) = (&mut self.rack, &self.sheet) {
+            self.thumbs.clear();
+            let _ = smooth_compose::glass::fade(&s.glass.root, None, 0., time, Duration::ZERO);
+            let _ = rack.step_back(time);
+        }
+    }
+    pub fn stepped_back(&self) -> bool {
+        self.rack.as_ref().is_some_and(|r| r.away)
+    }
+
     fn end_layers(&mut self) {
         if self.stack.is_some() {
-            self.thumbs.clear();
-            let _ = self.thumbs.restore_tree();
-            self.stack = None;
+            // The cover goes first, and is gone from the screen before the pictures over it are.
+            // The other way round the bare desktop flashes up between them and the real windows.
             if let Some((v, win)) = self.veil.take() {
                 win::visible(win, false);
+                smooth_platform::util::next_frame();
                 drop(v);
                 self.spare_veil = Some(win);
             }
+            self.thumbs.clear();
+            let _ = self.thumbs.restore_tree();
+            self.stack = None;
         }
     }
 
@@ -1258,6 +1394,8 @@ impl Overlay {
             now < *t
         });
         soon(self.fading_drags.iter().map(|f| f.1).min());
+        self.tab.take_if(|t| t.until.is_some_and(|t| now >= t));
+        soon(self.tab.as_ref().and_then(|t| t.until));
         if self.stack.is_none() && self.hide_at.is_some_and(|t| now >= t) {
             self.hide_at = None;
             win::visible(self.show, false);

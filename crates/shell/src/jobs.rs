@@ -24,6 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub enum Msg {
     Desktops(crate::desktops::Snapshot),
     Arrived(Arc<AtomicBool>, Option<crate::desktops::Landing>),
+    /// Whether a window went to another desktop.
+    Sent(bool),
     Key(os::keys::Key),
     Cleaner(bool),
     /// What was to be written to disk was, or could not be.

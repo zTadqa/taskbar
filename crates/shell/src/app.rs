@@ -152,7 +152,7 @@ struct Passing {
 }
 
 pub struct Services {
-    pub desktops: Sender<(i32, i32)>,
+    pub desktops: Sender<(i32, i32, bool)>,
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
@@ -223,7 +223,7 @@ pub struct App {
     /// The panel was opened by pointing, so it leaves with the pointer and never takes the keyboard.
     pub soft: bool,
     /// Whose keyboard it was before a panel took it.
-    before: isize,
+    pub before: isize,
     /// The last window in front that was neither ours nor the Start menu of Windows.
     pub last_front: isize,
     /// The switcher of Windows opened and ours takes its place: how often we have looked.
@@ -820,6 +820,7 @@ impl App {
             Tick::Trim => {
                 if self.shown.panel.is_none() {
                     self.thin_out();
+                    self.st.desktops.images.values_mut().for_each(|a| a.large = None);
                     // Only panels use these thumbnails. Release both decoded pixels and uploads.
                     self.st.icons.borrow_mut().retain(|key, _| !key.starts_with("preview:") && !key.starts_with("wall:"));
                     self.screens.iter_mut().for_each(Overlay::trim);
@@ -1034,6 +1035,7 @@ impl App {
             Msg::Key(k) => self.key(k),
             Msg::Desktops(data) => self.receive_desktops(data),
             Msg::Arrived(ticket, landing) => self.desktop_arrived(ticket, landing),
+            Msg::Sent(ok) => self.tab_sent(ok),
             Msg::Players(players) => {
                 st.players = players;
                 self.dirty |= topic::PLAYERS;
@@ -1403,13 +1405,16 @@ impl App {
             let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
         }
+        if self.st.desktops.lean() {
+            self.refresh_desktops();
+        }
         self.dirty = topic::ALL;
     }
     pub fn wallpaper(&self) {
         let v = if self.wallpaper_glass() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
         let main = self.screens.first().map_or((0, 0), |s| (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2));
         jobs::wallpaper(&self.link, main, v);
-        let _ = self.to.desktops.send(main);
+        let _ = self.to.desktops.send((main.0, main.1, self.st.desktops.lean()));
     }
 
     fn monitors(&self) -> Vec<util::Monitor> {
@@ -1731,10 +1736,11 @@ impl App {
                 self.dirty |= topic::NOTES;
             }
             let s = &self.screens[n];
-            let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
+            let alone = self.st.switch_mode == SwitchMode::WinTab && self.st.monitor == id;
+            let away = full || alone || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
             let called = s.button == Some(Button::Up);
             // It does not leave from under the pointer, except for something that is full screen.
-            if away && !full && s.side == Side::Here && self.revealed.is_none() && self.st.cfg.bar.hide != Hide::Button && self.near(s) {
+            if away && !full && !alone && s.side == Side::Here && self.revealed.is_none() && self.st.cfg.bar.hide != Hide::Button && self.near(s) {
                 self.revealed = Some(id);
                 self.after(Tick::Look, 400);
             }
@@ -1748,7 +1754,7 @@ impl App {
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
             let side = Side::of(Scene {
                 away,
-                revealed: called || self.revealed == Some(id),
+                revealed: !alone && (called || self.revealed == Some(id)),
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
                 middle: panel == Some(true) || cargo || s.has_cards(&self.st) || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: pointed || shot || self.news(full),
@@ -2139,7 +2145,7 @@ impl App {
         self.switch_cursor = None;
         self.dirty |= topic::VIEW;
         // The next opening has to fetch all of it again, so not while panels come and go.
-        self.later(Tick::Trim, 60_000);
+        self.later(Tick::Trim, 20_000);
         let mine = wins::foreground();
         if back && self.before != 0 && self.screens.iter().any(|s| s.input == mine) && wins::exists(self.before) {
             wins::activate(self.before);

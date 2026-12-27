@@ -59,6 +59,7 @@ to look for a moment. Meanwhile the apps wait in it, and a click on one calls ba
 
 **Alt+Tab** shows live windows on the current desktop. **Win+Tab** draws the desktop back into one large sheet, with your other
 desktops folded beside it. Click a fold or press Ctrl+Left or Ctrl+Right to look into it, and the plus to add a desktop.
+Drag a window onto a fold to send it to that desktop, or an icon out of a fold to bring it here, or either onto Close. Click a name to change it.
 Type to filter, press a number to jump, Delete to close a window. Press Enter to switch or Esc to go back.
 
 **AI plan limits** of all your accounts are one small mark on the bar, a ring for each that empties as the plan is used,
@@ -207,8 +208,8 @@ may be left out. For several accounts, give a list of these, or `{"accounts": [.
 
 ## Known limits
 
-- Windows does not let other programs move a window to another desktop. For that, use its Task View: turn off **Win+Tab** in
-  **Settings → Shortcuts**.
+- Dragging a window to another desktop needs Windows 11 24H2 or later. Before that, use the Task View of Windows: turn off
+  **Win+Tab** in **Settings → Shortcuts**.
 - Night light and casting have no public interface, so those tiles open the page Windows has for them.
 - While a program that runs as administrator is in front, Windows keeps its keys from normal programs.
   Win+Tab opens Task View there.

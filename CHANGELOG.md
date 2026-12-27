@@ -3,6 +3,23 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.8.1
+
+- Win+Tab: drag a window onto another desktop to send it there. The icons on a folded desktop can be dragged too, to the open desktop
+  or to another fold. This needs Windows 11 24H2 or later.
+- While you drag a window in Win+Tab, it swings along with the pointer and a Close button comes up at the bottom. Drop the window on it
+  to close it, also from a folded desktop.
+- Smooth takes less memory while it rests: the large wallpapers of Win+Tab are put away soon after you close it.
+- Click the name of a desktop to rename it. Enter keeps the new name, Esc drops it.
+- Win+Tab has the whole screen now: the bar steps aside while it is open. The desktop you are on has an Open button too.
+- The frame of the chosen window no longer stays behind in the first row when you move on to another one.
+- The search field and the button that takes you to a desktop are frosted glass now, take their colours from your wallpaper and light up
+  under the pointer. The button just says Open.
+- Desktops count their windows as tabs.
+- Win+Tab opens and closes more smoothly. Pointing at another desktop no longer makes it jump.
+- Going to another desktop no longer flashes, loses the shortcut or leaves the keyboard stuck.
+- The plus button no longer blinks.
+
 ## 0.8.0
 
 - Win+Tab draws your desktop back and unfolds the others beside it. Click a fold or press Ctrl+Left or Ctrl+Right to look around. Type to find windows on any desktop.

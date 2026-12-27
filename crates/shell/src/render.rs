@@ -988,10 +988,16 @@ fn folding_sheets_keep_only_the_shown_windows_and_reverse_without_a_window() -> 
             assert!(matches!(at(rack.layout.add), Act::NewDesktop));
             for leaf in &rack.layout.leaves {
                 assert!(matches!(at(leaf.bounds(rack.layout.stage)), Act::Browse(i) if *i == leaf.index));
+                let stage = rack.layout.stage;
+                let (x, y) = leaf.bounds(stage).center_point();
+                assert_eq!(views::fold::desktop_at(&st, ctx, x, y).unwrap().0, leaf.index);
+                // Its lowest icon is the last window, and can be taken by it.
+                let (x, y) = leaf.place(stage, leaf.face.w / 2., leaf.face.h - 38.);
+                assert_eq!(views::fold::icon_at(&st, ctx, x, y), st.desk_windows(leaf.index).last().map(|w| (w.hwnd, leaf.index)));
             }
-            assert_eq!(page.out.spots.iter().any(|s| matches!(s.act, Act::GoDesktop)), i != 1);
+            assert!(page.out.spots.iter().any(|s| matches!(s.act, Act::GoDesktop)));
             if start {
-                rack.close(scale, true)?;
+                rack.close(scale, true, Duration::ZERO, Duration::from_millis(210))?;
                 rack.place(&cx, views::topic::VIEW, true, false)?;
                 assert!(rack.closing.is_none());
             }

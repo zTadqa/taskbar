@@ -48,6 +48,8 @@ pub enum Grab {
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
+    /// A window on its way from one desktop to another: which, from where, and the window that listens.
+    Tab(isize, usize, isize),
 }
 
 /// Pointer travel that turns a click into a drag.
@@ -56,6 +58,7 @@ const ISLAND_DRAG: f32 = 9.0;
 const TAKE_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
 const WINDOW_DRAG: f32 = 14.0;
+const TAB_DRAG: f32 = 8.0;
 /// How far one notch of the wheel scrolls.
 const NOTCH: f32 = 92.0;
 
@@ -183,6 +186,21 @@ impl App {
                         self.shown.cargo = Some(Cargo { win, at: self.last, grip: (px - r.x, py - r.y), size: (r.w, r.h), home, to: None });
                         self.haul();
                     }
+                    (Slot::Sheet, None) if far > TAB_DRAG && self.st.switch_mode == SwitchMode::WinTab && self.st.desktops.pending.is_none() && self.st.desktops.list.len() > 1 => {
+                        let (place, px, py) = (*place, *px, *py);
+                        let taken = match self.screens[n].spot(Slot::Sheet, place).map(|(s, _)| &s.act) {
+                            Some(Act::Window(w)) => Some((*w, self.st.desktops.shown)),
+                            Some(Act::Browse(_)) => crate::views::fold::icon_at(&self.st, self.screens[n].ctx, px, py),
+                            _ => None,
+                        };
+                        let Some((win, from)) = taken else { return };
+                        let Some(w) = self.st.desk_windows(from).iter().find(|w| w.hwnd == win) else { return };
+                        let _ = self.screens[n].pick_tab(&self.st, self.motion, w, px, py);
+                        self.feel(n, Slot::Sheet, place, None);
+                        self.point(n, None);
+                        self.grab = Grab::Tab(win, from, h);
+                        self.drag_tab(n, x, y);
+                    }
                     _ => {}
                 }
             }
@@ -205,6 +223,7 @@ impl App {
                 self.drag_island(n, i, x);
             }
             Grab::Window => {}
+            Grab::Tab(..) => self.drag_tab(n, x, y),
         }
     }
 
@@ -561,6 +580,7 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => self.drop_window(),
+            Grab::Tab(win, from, _) => self.drop_tab(n, win, from, Some((x, y))),
             _ => {}
         }
         // What was pressed may have taken the bar off this screen.
@@ -592,6 +612,11 @@ impl App {
             Grab::Window => {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
+            }
+            Grab::Tab(win, from, h) => {
+                if let Some(n) = self.index(h) {
+                    self.drop_tab(n, win, from, None);
+                }
             }
             Grab::Text(..) | Grab::Scroll(..) => {}
         }
@@ -863,7 +888,30 @@ impl App {
             if self.st.desktops.pending.is_some() && k != VK_ESCAPE {
                 return;
             }
+            if matches!(self.grab, Grab::Tab(..)) {
+                if k == VK_ESCAPE {
+                    win::capture(None);
+                    self.let_go();
+                }
+                return;
+            }
             let i = self.st.desktops.shown;
+            // While a name is typed the keys belong to it.
+            if self.st.field == Some(Field::DeskName) {
+                match k {
+                    VK_RETURN | VK_TAB | VK_ESCAPE => {
+                        if k == VK_ESCAPE {
+                            self.st.desktops.renaming = None;
+                        }
+                        self.set_field(Some(Field::Filter));
+                        self.dirty |= topic::VIEW;
+                    }
+                    _ => {
+                        self.edit_key(Field::DeskName, k, held.ctrl, held.shift);
+                    }
+                }
+                return;
+            }
             return match k {
                 VK_RETURN if held.ctrl => self.go_desktop(None, false),
                 VK_LEFT if held.ctrl => self.browse(i.saturating_sub(1)),
@@ -1317,6 +1365,10 @@ impl App {
         }
     }
     pub fn reset_switch(&mut self) {
+        if matches!(self.grab, Grab::Tab(..)) {
+            win::capture(None);
+            self.let_go();
+        }
         if let Some(ticket) = self.st.desktops.pending.take() {
             ticket.store(true, Relaxed);
         }

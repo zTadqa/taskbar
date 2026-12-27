@@ -21,6 +21,11 @@ impl Leaf {
         let scale = EYE / (EYE - self.z + dx * self.angle.sin());
         (stage.cx() + (self.face.x + dx * self.angle.cos() - stage.cx()) * scale, self.face.h * scale)
     }
+    /// Where a point of the face is seen.
+    pub fn place(self, stage: Rect, x: f32, y: f32) -> (f32, f32) {
+        let scale = EYE / (EYE - self.z + x * self.angle.sin());
+        (stage.cx() + (self.face.x + x * self.angle.cos() - stage.cx()) * scale, stage.cy() + (y - self.face.h / 2.) * scale)
+    }
     pub fn bounds(self, stage: Rect) -> Rect {
         let (x, h) = self.edge(stage, false);
         let (end, h2) = self.edge(stage, true);
@@ -223,6 +228,9 @@ mod tests {
                 let a = f.leaves[1];
                 assert!((a.z + 68.16).abs() < 0.02 && (a.angle + TOWARD).abs() < 0.001);
                 assert!((a.edge(f.stage, true).0 - 1425.).abs() < 1.);
+                let (x, height) = a.edge(f.stage, true);
+                let corner = a.place(f.stage, a.face.w, a.face.h);
+                assert!((corner.0 - x).abs() < 0.01 && (corner.1 - f.stage.cy() - height / 2.).abs() < 0.01);
             }
         }
     }

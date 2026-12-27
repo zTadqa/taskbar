@@ -44,6 +44,8 @@ struct Sheet {
     frame: RECT,
     border: u32,
     round: f32,
+    /// Its picture is no larger than its tile.
+    small: bool,
     layer: Layer,
     curves: Option<[Curve; 9]>,
     start: Instant,
@@ -64,6 +66,16 @@ fn flight_curves(start: [(f32, f32); 9], to: Pose, wait: f32, end: f32) -> [Curv
     std::array::from_fn(|i| Curve::travel(start[i], to[i], wait, end))
 }
 
+fn cloaked(h: isize) -> bool {
+    let mut on = 0u32;
+    unsafe { DwmGetWindowAttribute(HWND(h as _), DWMWA_CLOAKED, &mut on as *mut _ as _, size_of::<u32>() as u32).is_ok() && on != 0 }
+}
+
+/// Whether one of these, all further up, hides it. A pixel of the frame may stick out.
+fn covered(r: Rect, above: &[Rect]) -> bool {
+    above.iter().any(|a| a.x <= r.x + 1.0 && a.y <= r.y + 1.0 && a.right() >= r.right() - 1.0 && a.bottom() >= r.bottom() - 1.0)
+}
+
 fn home(screen: Screen, window: RECT, frame: RECT) -> Pose {
     let bounds = rect((frame.left - screen.x) as f32, (frame.top - screen.y) as f32, (frame.right - frame.left) as f32, (frame.bottom - frame.top) as f32);
     // The live window already carries DWM's own corner mask. Do not cut into it,
@@ -72,7 +84,7 @@ fn home(screen: Screen, window: RECT, frame: RECT) -> Pose {
 }
 
 impl Sheet {
-    fn new(tree: &Tree, win: HWND, src: isize, screen: Screen) -> Result<Self> {
+    fn new(tree: &Tree, win: HWND, src: isize, screen: Screen, tile: Option<Rect>) -> Result<Self> {
         let source = HWND(src as _);
         let dev = &tree.dev;
         let Shape { window, frame, border, round } = Shape::of(win, source);
@@ -80,18 +92,24 @@ impl Sheet {
         if frame.right <= frame.left || frame.bottom <= frame.top || whole.right <= 0 || whole.bottom <= 0 {
             return Err(E_INVALIDARG.into());
         }
-        let (v, id) = shared().and_then(|make| live(make, tree, win, source, whole, whole)).ok_or(Error::from_hresult(E_NOTIMPL))?;
+        // The compositor reduces it once, not in every frame.
+        let k = tile.map_or(1.0, |t| picture(SIZE { cx: whole.right, cy: whole.bottom }, window, frame, border, round, t).1.min(1.0));
+        let to = RECT { left: 0, top: 0, right: (whole.right as f32 * k).ceil() as i32, bottom: (whole.bottom as f32 * k).ceil() as i32 };
+        let (v, id) = shared().and_then(|make| live(make, tree, win, source, whole, to)).ok_or(Error::from_hresult(E_NOTIMPL))?;
         let picture = Picture(id);
-        let layer = Layer::new(dev, &v.cast()?)?;
-        Ok(Self { _picture: picture, source: src, home: home(screen, window, frame), window, frame, border, round, layer, curves: None, start: Instant::now() })
+        let layer = Layer::new(dev, &v.cast()?, (whole.right as f32 / to.right as f32, whole.bottom as f32 / to.bottom as f32))?;
+        Ok(Self { small: tile.is_some(), _picture: picture, source: src, home: home(screen, window, frame), window, frame, border, round, layer, curves: None, start: Instant::now() })
     }
 }
 
 impl Layer {
-    fn new(dev: &IDCompositionDesktopDevice, page: &IDCompositionVisual3) -> Result<Self> {
+    fn new(dev: &IDCompositionDesktopDevice, page: &IDCompositionVisual3, whole: (f32, f32)) -> Result<Self> {
         unsafe {
             let (scale, place) = (dev.CreateScaleTransform3D()?, dev.CreateTranslateTransform3D()?);
-            page.SetTransform(&dev.CreateTransform3DGroup(&[Some(scale.cast()?), Some(place.cast()?)])?)?;
+            let size = dev.CreateScaleTransform3D()?;
+            size.SetScaleX2(whole.0)?;
+            size.SetScaleY2(whole.1)?;
+            page.SetTransform(&dev.CreateTransform3DGroup(&[Some(size.cast()?), Some(scale.cast()?), Some(place.cast()?)])?)?;
             let visual: IDCompositionVisual3 = dev.CreateVisual()?.cast()?;
             let clip = dev.CreateRectangleClip()?;
             visual.SetClip(&clip)?;
@@ -166,12 +184,14 @@ pub struct Stack {
     chosen: Option<isize>,
     waiting: Option<Instant>,
     browsing: bool,
+    /// When the real windows of another desktop have surely been drawn.
+    drawn: Option<Instant>,
 }
 
 impl Stack {
     pub fn open(thumbs: &mut Thumbs, screen: Screen, order: Vec<Source>, raised: Raised, radius: f32) -> Result<Self> {
         let tiles = order.iter().filter(|s| s.tile.w > 0.0).map(|s| (s.hwnd, s.tile)).collect();
-        let mut stack = Self { screen, order, tiles, raised, radius, flight: None, returning: false, chosen: None, waiting: None, browsing: false };
+        let mut stack = Self { screen, order, tiles, raised, radius, flight: None, returning: false, chosen: None, waiting: None, browsing: false, drawn: None };
         stack.fly(thumbs, true)?;
         Ok(stack)
     }
@@ -185,6 +205,7 @@ impl Stack {
         self.waiting = None;
         self.chosen = None;
         self.browsing = true;
+        self.drawn = None;
         self.flight = None;
         self.fly(thumbs, true)
     }
@@ -262,6 +283,21 @@ impl Stack {
             Some(f) => f,
             None => Flight { root: unsafe { tree.dev.CreateVisual()? }, sheets: vec![], until: Instant::now() },
         };
+        // Every full-size picture on its way costs the compositor a screenful in each frame. What lies
+        // wholly behind another window would only be seen in passing, so it stays with its tile.
+        let turn = first && self.browsing;
+        let (mut seen, mut behind) = (vec![], vec![]);
+        let (top, rest): (Vec<&Source>, Vec<&Source>) = self.order.iter().partition(|s| self.chosen == Some(s.hwnd));
+        for s in top.into_iter().chain(rest) {
+            let f = Shape::of(win, HWND(s.hwnd as _)).frame;
+            let r = rect(f.left as f32, f.top as f32, (f.right - f.left) as f32, (f.bottom - f.top) as f32);
+            if turn || s.minimized && self.chosen != Some(s.hwnd) || covered(r, &seen) {
+                behind.push(s.hwnd);
+            } else {
+                seen.push(r);
+            }
+        }
+        flight.sheets.retain(|s| !s.small || behind.contains(&s.source));
         // A restored window has a place to go to now.
         flight.sheets.retain(|s| !(self.chosen == Some(s.source) && self.order.iter().any(|o| o.hwnd == s.source && o.minimized)));
         for src in &self.order {
@@ -269,7 +305,7 @@ impl Stack {
                 continue;
             }
             // One window that will not have its picture taken must not cost the others their movement.
-            if let Ok(sheet) = Sheet::new(tree, win, src.hwnd, self.screen) {
+            if let Ok(sheet) = Sheet::new(tree, win, src.hwnd, self.screen, (behind.contains(&src.hwnd) && src.tile.w > 0.0).then_some(src.tile)) {
                 flight.sheets.push(sheet);
             }
         }
@@ -279,7 +315,6 @@ impl Stack {
         let dev = tree.dev.clone();
         let target = tree.target.clone();
         let now = Instant::now();
-        let turn = first && self.browsing;
         let mut duration = if self.returning { CLOSE } else { OPEN };
         unsafe { flight.root.RemoveAllVisuals()? };
         // With no reference visual, TRUE puts the next sheet behind all its siblings.
@@ -294,6 +329,11 @@ impl Stack {
                 tile[8] = 0.0;
             }
             let mut home = sheet.home;
+            let still = behind.contains(&src.hwnd);
+            if still {
+                home = tile;
+                home[8] = 0.0;
+            }
             if turn || src.minimized && !chosen {
                 home = tile;
                 home[8] = 0.0;
@@ -320,7 +360,16 @@ impl Stack {
                 let wait = lift::stagger(src.rank);
                 (wait, wait + lift::RISE)
             } else {
-                (if first && src.minimized { 0.06 } else { 0. }, duration)
+                (
+                    if first && src.minimized {
+                        0.06
+                    } else if first && still {
+                        0.08
+                    } else {
+                        0.
+                    },
+                    duration,
+                )
             };
             duration = duration.max(end);
             let start = std::array::from_fn(|i| sheet.curves.as_ref().map_or((from[i], velocity[i]), |c| c[i].at(elapsed)));
@@ -367,6 +416,16 @@ impl Stack {
             return Ok(Some(f.until));
         }
         if self.returning {
+            // Windows shows the windows of another desktop a good while after it has gone there.
+            if self.browsing && now < f.until + Duration::from_millis(450) {
+                if self.order.iter().any(|s| !s.minimized && cloaked(s.hwnd)) {
+                    self.drawn = None;
+                    return Ok(Some(retry));
+                }
+                if now < *self.drawn.get_or_insert(now + Duration::from_millis(50)) {
+                    return Ok(Some(retry));
+                }
+            }
             if let Some(h) = self.chosen {
                 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetLastActivePopup};
                 let h = HWND(h as _);
@@ -399,6 +458,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_window_wholly_behind_another_stays_with_its_tile() {
+        let screen = rect(0., 0., 1920., 1140.);
+        assert!(covered(rect(100., 100., 800., 600.), &[screen]));
+        assert!(covered(rect(-1., 0., 1921., 1141.), &[screen]));
+        assert!(!covered(rect(1700., 100., 800., 600.), &[screen]));
+        assert!(!covered(screen, &[rect(0., 0., 960., 1140.), rect(960., 0., 960., 1140.)]));
+        assert!(!covered(screen, &[]));
+    }
+
+    #[test]
     fn maximised_and_snapped_start_on_their_exact_frame() {
         let screen = Screen { x: -2560, y: -300, width: 2560, height: 1440, scale: 1.5 };
         for width in [1280, 2560] {
@@ -413,7 +482,7 @@ mod tests {
     fn compositor_accepts_the_clip_and_curves_without_a_window() -> Result<()> {
         unsafe {
             let dev: IDCompositionDesktopDevice = DCompositionCreateDevice2(None)?;
-            let layer = Layer::new(&dev, &dev.CreateVisual()?.cast()?)?;
+            let layer = Layer::new(&dev, &dev.CreateVisual()?.cast()?, (1., 1.))?;
             let start = pose(rect(0., 0., 1920., 1020.), 1., 0., 0., 0., 1.);
             let end = pose(rect(32., 87., 480., 255.), 0.25, 32., 87., 14., DIM);
             let paths = flight_curves(start.map(|x| (x, 0.)), end, 0., OPEN);

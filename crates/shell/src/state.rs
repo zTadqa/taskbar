@@ -120,6 +120,7 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    DeskName,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -194,6 +195,7 @@ pub enum Act {
     Browse(usize),
     NextHit(usize),
     GoDesktop,
+    RenameDesktop,
     NewDesktop,
     Memory(MemoryAct),
     None,

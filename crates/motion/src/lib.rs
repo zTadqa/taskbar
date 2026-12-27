@@ -227,6 +227,10 @@ impl Motion {
     pub fn swing(&self) -> Option<Spring> {
         self.spring(13.0, 0.5)
     }
+    /// What the pointer carries stays close behind it.
+    pub fn carry(&self) -> Option<Spring> {
+        self.spring(60.0, 0.85)
+    }
     /// One hop of an icon, from the ground to the ground.
     pub fn hop(&self) -> Duration {
         if self.style == Style::Calm {

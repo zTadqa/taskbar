@@ -352,15 +352,8 @@ pub(crate) fn desktop(direction: i32) -> bool {
         std::cmp::Ordering::Greater => VK_RIGHT,
         _ => VK_D,
     };
-    let mut inputs = Vec::with_capacity(6);
-    let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) >= 0 };
-    if ctrl {
-        inputs.push(press(VK_CONTROL, false));
-    }
-    inputs.extend([press(VK_LWIN, false), press(key, false), press(key, true), press(VK_LWIN, true)]);
-    if ctrl {
-        inputs.push(press(VK_CONTROL, true));
-    }
+    // Always with a Ctrl of its own: the one of Ctrl+Enter may be let go at this very moment.
+    let inputs = [press(VK_CONTROL, false), press(VK_LWIN, false), press(key, false), press(key, true), press(VK_LWIN, true), press(VK_CONTROL, true)];
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
 }
 fn letter(c: u16, up: bool) -> INPUT {

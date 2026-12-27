@@ -111,7 +111,8 @@ impl Raised {
         }
         if was != to {
             let (v, size, at) = (&l.visual, l.visual.Size()?, px(r, cx.scale));
-            v.SetOffset(Vector3 { X: (at.cx() - size.X / 2.0).round(), Y: (at.cy() - size.Y / 2.0).round(), Z: 0.0 })?;
+            // Not `SetOffset` alone: its rise when the page opened would keep it at the height of the first choice.
+            glide(v, (at.cx() - size.X / 2.0).round(), (at.cy() - size.Y / 2.0).round(), None)?;
             v.SetCenterPoint(Vector3 { X: size.X / 2.0, Y: size.Y / 2.0, Z: 0.0 })?;
             fade(v, None, 1.0, Duration::ZERO, Duration::ZERO)?;
             let on = cx.motion.pop().filter(|_| self.rise);
@@ -1248,10 +1249,12 @@ impl Page {
 
     pub fn glint(&mut self, cx: &Cx, at: Option<(f32, f32)>) -> Result<()> {
         let over = at.and_then(|(x, y)| {
-            let spot = self.out.spots.iter().find(|s| matches!(s.act, Act::Window(_)) && s.r.contains(x, y))?;
-            Some((spot.r, x, y))
+            let spot = self.out.spots.iter().find(|s| matches!(s.act, Act::Window(_) | Act::Field(Field::Filter) | Act::GoDesktop) && s.r.contains(x, y))?;
+            // A pill has round ends; a picture of a window has its own corners.
+            let q = if matches!(spot.act, Act::Window(_)) { crate::ui::SHOT + 2.0 } else { spot.r.h / 2.0 };
+            Some((spot.r, q, x, y))
         });
-        let Some((r, x, y)) = over else {
+        let Some((r, q, x, y)) = over else {
             if let Some((f, _, _)) = &self.glint {
                 f.hide(cx.motion.content_out())?;
             }
@@ -1271,7 +1274,7 @@ impl Page {
             let reach = (r.w.min(r.h) * 0.86).max(95.0 * k);
             light.SetEllipseRadius(Vector2 { X: reach, Y: reach })?;
             f.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
-            f.go(rect(0., 0., r.w, r.h), (crate::ui::SHOT + 2.0) * k, None, cx.motion.content_out())?;
+            f.go(rect(0., 0., r.w, r.h), q * k, None, cx.motion.content_out())?;
             *last = r;
         }
         light.SetEllipseCenter(Vector2 { X: x * k - r.x, Y: y * k - r.y })

@@ -10,7 +10,7 @@ use smooth_compose::{
     Gfx, Layer,
 };
 use smooth_core::{
-    color::{rgb, Color},
+    color::Color,
     fold::{Fold, Leaf, EYE},
 };
 use smooth_motion::lift::{Curve, CLOSE, OPEN, TURN};
@@ -39,10 +39,14 @@ pub struct Rack {
     pub controls: Option<Box<crate::surface::Surface>>,
     pub layout: Fold,
     pub closing: Option<Instant>,
+    /// Faded out, but not closed.
+    pub away: bool,
     full: Fold,
     art: Vec<usize>,
     query: String,
     reduced: bool,
+    /// Painted while the large wallpapers were put away.
+    pub rough: bool,
 }
 
 struct Face {
@@ -77,7 +81,6 @@ impl Face {
             None => fold::sheet(p, cx.st, f),
         })?;
         self.layer.stretch()?;
-        shadow(&self.layer.visual, cx.scale, 36., 18., rgb(0x010616).alpha(if cx.st.pal.dark { 0.48 } else { 0.22 }))?;
         let (height, v) = (size.h * cx.scale, &self.layer.visual);
         v.SetSize(Vector2 { X: size.w * cx.scale, Y: height })?;
         v.SetCenterPoint(Vector3 { X: 0., Y: height / 2., Z: 0. })?;
@@ -89,16 +92,28 @@ impl Face {
         let elapsed = now.saturating_duration_since(self.since).as_secs_f32();
         let v = &self.layer.visual;
         let size = v.Size()?;
-        v.SetOffset(Vector3 { X: 0., Y: (stage_height * k - size.Y) / 2., Z: 0. })?;
         let names = [h!("Offset.X"), h!("Scale.X"), h!("Scale.Y"), h!("Offset.Z"), h!("RotationAngle")];
         let factors = [k, k / size.X, k / size.Y, k, 1.];
         let c = v.Compositor()?;
+        // An animation only takes hold a frame later. Until then the face must be where it was,
+        // at its new size too.
+        let now_at: [f32; 5] = std::array::from_fn(|i| self.paths[i].at(elapsed).0 * factors[i]);
+        for name in names {
+            v.StopAnimation(name)?;
+        }
+        v.SetOffset(Vector3 { X: now_at[0], Y: (stage_height * k - size.Y) / 2., Z: now_at[3] })?;
+        v.SetScale(Vector3 { X: now_at[1], Y: now_at[2], Z: 1. })?;
+        v.SetRotationAngle(now_at[4])?;
         for i in 0..5 {
             let from = self.paths[i].at(elapsed);
             let to = target[i];
             let curve = Curve::travel(from, to, 0., time);
+            self.paths[i] = curve.clone();
+            if from == (to, 0.) {
+                continue;
+            }
             let a = c.CreateScalarKeyFrameAnimation()?;
-            if time > 0. && from != (to, 0.) {
+            if time > 0. {
                 a.InsertKeyFrame(0., from.0 * factors[i])?;
                 // A cubic in time becomes a Bezier with equally spaced control points.
                 // This preserves the tangent we sample if the user reverses midway.
@@ -115,10 +130,9 @@ impl Face {
             } else {
                 a.InsertKeyFrame(1., to * factors[i])?;
             }
-            a.SetDuration(span(Duration::from_secs_f32(if from == (to, 0.) { 0.001 } else { time.max(0.001) })))?;
+            a.SetDuration(span(Duration::from_secs_f32(time.max(0.001))))?;
             a.SetStopBehavior(AnimationStopBehavior::SetToFinalValue)?;
             v.StartAnimation(names[i], &a)?;
-            self.paths[i] = curve;
         }
         self.since = now;
         Ok(())
@@ -137,7 +151,22 @@ impl Rack {
         root.Children()?.InsertAtTop(&add.visual)?;
         add.paint(48., 48., cx.scale, |p| fold::plus(p, cx.st))?;
         let full = fold::layout(cx.st, cx.ctx, true);
-        Ok(Self { root, camera, behind, add, faces: vec![], controls: None, layout: full.clone(), closing: None, full, art: vec![], query: String::new(), reduced: cx.motion.reduced })
+        Ok(Self {
+            root,
+            camera,
+            behind,
+            add,
+            faces: vec![],
+            controls: None,
+            layout: full.clone(),
+            closing: None,
+            away: false,
+            full,
+            art: vec![],
+            query: String::new(),
+            reduced: cx.motion.reduced,
+            rough: false,
+        })
     }
 
     /// Cache the wallpaper surfaces with the rest of the style. Nothing is attached
@@ -153,9 +182,10 @@ impl Rack {
         let f = fold::layout(st, cx.ctx, false);
         let start = self.faces.is_empty() || opening;
         let returning = self.closing.take().is_some();
+        self.away &= !(start || returning);
         let turn = self.layout.open != f.open;
         let geometry = start || returning || f != self.layout || self.reduced != cx.motion.reduced;
-        let paint = self.faces.is_empty() || turn || f.sheet != self.layout.sheet || self.art != st.desktops.art || dirty == topic::ALL || self.behind.stale();
+        let paint = self.faces.is_empty() || turn || f.sheet != self.layout.sheet || self.art != st.desktops.art || dirty == topic::ALL || self.behind.stale() || self.rough && !st.desktops.lean();
         let query = st.draft(crate::state::Field::Filter);
         let sides = paint || f != self.layout || self.query != query || dirty & (topic::ICONS | topic::EDIT | topic::APPS) != 0;
         if !geometry && !sides {
@@ -165,6 +195,7 @@ impl Rack {
         self.reduced = cx.motion.reduced;
         let stage = f.stage.scale(k);
         if paint {
+            self.rough = false;
             self.root.SetSize(Vector2 { X: stage.w, Y: stage.h })?;
             self.root.SetOffset(Vector3 { X: stage.x, Y: stage.y, Z: 0. })?;
             let d = EYE * k;
@@ -186,7 +217,9 @@ impl Rack {
         };
         let kids = self.camera.Children()?;
         let now = Instant::now();
-        if geometry {
+        // Their order changes only with the open one: a pointer passing over them must not rebuild it.
+        let restack = start || returning || turn || self.faces.len() != f.leaves.len() + 1;
+        if restack {
             kids.RemoveAll()?;
             self.faces.retain(|a| pose(&f, a.index).is_some());
         }
@@ -201,6 +234,7 @@ impl Rack {
             };
             if paint || leaf.is_some() && f != self.layout {
                 face.paint(cx, &f, leaf)?;
+                self.rough |= st.desktops.lean();
             }
             if let Some(l) = leaf.filter(|_| sides) {
                 face.label.paint(l.face.w, l.face.h, k, |p| fold::label(&Ui::new(p, st, cx.ctx), &f, l))?;
@@ -214,19 +248,34 @@ impl Rack {
                     face.paths = pose(&self.full, i).unwrap_or(to).map(|v| Curve::travel((v, 0.), v, 0., 0.));
                 }
                 face.aim(to, f.stage.h, k, time, now)?;
-                kids.InsertAtTop(&face.layer.visual)?;
+                if restack {
+                    kids.InsertAtTop(&face.layer.visual)?;
+                }
             }
         }
         self.add.visual.SetOffset(Vector3 { X: f.add.x * k, Y: (f.add.y - f.stage.y) * k, Z: 0. })?;
         if !prepare && (start || returning || turn && self.reduced) {
-            fade(&self.root, if returning { None } else { Some(0.) }, 1., Duration::from_millis(if self.reduced { 65 } else { 120 }), Duration::ZERO)?;
+            self.light(if returning { None } else { Some(0.) }, 1., Duration::from_millis(if self.reduced { 65 } else { 120 }), Duration::ZERO)?;
         }
         query.clone_into(&mut self.query);
         self.layout = f;
         Ok(())
     }
 
-    pub fn close(&mut self, k: f32, unfold: bool) -> Result<()> {
+    /// Each on its own. A fade of them all together makes the compositor draw the whole screen aside in every frame.
+    fn light(&self, from: Option<f32>, to: f32, time: Duration, wait: Duration) -> Result<()> {
+        for l in [&self.behind, &self.add].into_iter().chain(self.faces.iter().map(|f| &f.layer)) {
+            fade(&l.visual, from, to, time, wait)?;
+        }
+        Ok(())
+    }
+
+    pub fn step_back(&mut self, time: Duration) -> Result<()> {
+        self.away = true;
+        self.light(None, 0., time, Duration::ZERO)
+    }
+
+    pub fn close(&mut self, k: f32, unfold: bool, wait: Duration, time: Duration) -> Result<()> {
         if self.closing.is_some() {
             return Ok(());
         }
@@ -238,9 +287,9 @@ impl Rack {
                 }
             }
         }
-        let time = Duration::from_millis(if self.reduced { 65 } else { 210 });
-        fade(&self.root, None, 0., time, Duration::ZERO)?;
-        self.closing = Some(now + time);
+        let time = if self.reduced { time.min(Duration::from_millis(65)) } else { time };
+        self.light(None, 0., time, wait)?;
+        self.closing = Some(now + wait + time);
         Ok(())
     }
 }
