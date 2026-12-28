@@ -6,7 +6,7 @@ use crate::{
     views::{fold, topic},
 };
 use smooth_compose::{
-    glass::{fade, span},
+    glass::{fade, go, span},
     Gfx, Layer,
 };
 use smooth_core::{
@@ -36,13 +36,17 @@ pub struct Rack {
     behind: Layer,
     add: Layer,
     faces: Vec<Face>,
+    // Only while Win+Tab is open. Reversing a turn can reuse every wallpaper.
+    previous: Option<(Fold, Vec<Face>)>,
     pub controls: Option<Box<crate::surface::Surface>>,
     pub layout: Fold,
     pub closing: Option<Instant>,
     /// Faded out, but not closed.
     pub away: bool,
+    advancing: bool,
     full: Fold,
     art: Vec<u64>,
+    hover: Option<usize>,
     query: String,
     reduced: bool,
 }
@@ -105,13 +109,18 @@ impl Face {
         for i in 0..5 {
             let from = self.paths[i].at(elapsed);
             let to = target[i];
-            let curve = Curve::travel(from, to, 0., time);
-            self.paths[i] = curve.clone();
+            self.paths[i] = Curve::travel(from, to, 0., time);
+            let curve = &self.paths[i];
             if from == (to, 0.) {
                 continue;
             }
             let a = c.CreateScalarKeyFrameAnimation()?;
-            if time > 0. {
+            if time > 0. && from.1 == 0. {
+                // Curve::travel starts at rest on this single cubic. Keep its samples for reversals.
+                let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.2, Y: 0.8 }, Vector2 { X: 0.2, Y: 1. })?;
+                a.InsertKeyFrame(0., from.0 * factors[i])?;
+                a.InsertKeyFrameWithEasingFunction(1., to * factors[i], &ease)?;
+            } else if time > 0. {
                 a.InsertKeyFrame(0., from.0 * factors[i])?;
                 // A cubic in time becomes a Bezier with equally spaced control points.
                 // This preserves the tangent we sample if the user reverses midway.
@@ -149,7 +158,24 @@ impl Rack {
         root.Children()?.InsertAtTop(&add.visual)?;
         add.paint(48., 48., cx.scale, |p| fold::plus(p, cx.st))?;
         let full = fold::layout(cx.st, cx.ctx, true);
-        Ok(Self { root, camera, behind, add, faces: vec![], controls: None, layout: full.clone(), closing: None, away: false, full, art: vec![], query: String::new(), reduced: cx.motion.reduced })
+        Ok(Self {
+            root,
+            camera,
+            behind,
+            add,
+            faces: vec![],
+            previous: None,
+            controls: None,
+            layout: full.clone(),
+            closing: None,
+            away: false,
+            advancing: false,
+            full,
+            art: vec![],
+            hover: None,
+            query: String::new(),
+            reduced: cx.motion.reduced,
+        })
     }
 
     /// Cache the wallpaper surfaces with the rest of the style. Nothing is attached
@@ -160,6 +186,10 @@ impl Rack {
         Ok(rack)
     }
 
+    pub fn drop_previous(&mut self) {
+        self.previous = None;
+    }
+
     pub fn place(&mut self, cx: &Cx, dirty: u32, opening: bool, prepare: bool) -> Result<()> {
         let (k, st) = (cx.scale, cx.st);
         let f = fold::layout(st, cx.ctx, false);
@@ -167,10 +197,19 @@ impl Rack {
         let returning = self.closing.take().is_some();
         self.away &= !(start || returning);
         let turn = self.layout.open != f.open;
-        let geometry = start || returning || f != self.layout || self.reduced != cx.motion.reduced;
-        let paint = self.faces.is_empty() || turn || f.sheet != self.layout.sheet || self.art != st.desktops.art || dirty == topic::ALL || self.behind.stale();
+        if self.advancing && st.desktops.pending.is_some() && !opening && !turn && f.stage == self.layout.stage && dirty != topic::ALL && !self.behind.stale() {
+            return Ok(());
+        }
+        let reversed = std::mem::take(&mut self.advancing);
+        let geometry = reversed || start || returning || f != self.layout || self.reduced != cx.motion.reduced;
+        let invalid = self.art != st.desktops.art || dirty == topic::ALL || self.behind.stale() || self.layout.stage != f.stage;
+        if invalid {
+            self.drop_previous();
+        }
+        let paint = self.faces.is_empty() || turn || f.sheet != self.layout.sheet || invalid;
         let query = st.draft(crate::state::Field::Filter);
-        let sides = paint || f != self.layout || self.query != query || dirty & (topic::ICONS | topic::EDIT | topic::APPS) != 0;
+        let count_changed = self.faces.len() != f.leaves.len() + 1;
+        let sides = paint || count_changed || self.query != query || dirty & (topic::ICONS | topic::EDIT | topic::APPS) != 0;
         if !geometry && !sides {
             return Ok(());
         }
@@ -194,15 +233,41 @@ impl Rack {
             0.
         } else if start || returning {
             OPEN
+        } else if !turn {
+            cx.motion.content_in().as_secs_f32()
         } else {
             TURN
         };
         let kids = self.camera.Children()?;
         let now = Instant::now();
         // Their order changes only with the open one: a pointer passing over them must not rebuild it.
-        let restack = start || returning || turn || self.faces.len() != f.leaves.len() + 1;
+        let restack = start || returning || turn || count_changed;
+        let mut reuse = false;
         if restack {
             kids.RemoveAll()?;
+            if turn && !start && !returning && !invalid {
+                let mut other = match self.previous.take() {
+                    Some((previous, faces)) => {
+                        reuse = previous.open == f.open
+                            && previous.sheet == f.sheet
+                            && previous.leaves.len() == f.leaves.len()
+                            && previous.leaves.iter().zip(&f.leaves).all(|(a, b)| a.index == b.index && a.face.w == b.face.w && a.face.h == b.face.h && a.angle.signum() == b.angle.signum())
+                            && faces.iter().all(|a| !a.layer.stale());
+                        faces
+                    }
+                    None => Vec::new(),
+                };
+                // Keep the position and velocity of each physical hinge, not those of the cached page.
+                for face in &mut other {
+                    if let Some(last) = self.faces.iter().find(|a| a.index == face.index) {
+                        face.paths.clone_from(&last.paths);
+                        face.since = last.since;
+                    } else if let Some(to) = pose(&self.full, face.index) {
+                        face.paths = to.map(|v| Curve::travel((v, 0.), v, 0., 0.));
+                    }
+                }
+                self.previous = Some((self.layout.clone(), std::mem::replace(&mut self.faces, other)));
+            }
             self.faces.retain(|a| pose(&f, a.index).is_some());
         }
         for (i, leaf) in f.leaves.iter().map(|l| (l.index, Some(*l))).chain([(f.open, None)]) {
@@ -211,20 +276,41 @@ impl Rack {
                 &mut self.faces[n]
             } else {
                 let from = pose(&self.full, i).unwrap_or(to);
-                self.faces.push(Face::new(cx.gfx, i, from)?);
+                let mut fresh = Face::new(cx.gfx, i, from)?;
+                if let Some(last) = self.previous.as_ref().and_then(|(_, faces)| faces.iter().find(|a| a.index == i)) {
+                    fresh.paths.clone_from(&last.paths);
+                    fresh.since = last.since;
+                }
+                self.faces.push(fresh);
                 self.faces.last_mut().unwrap()
             };
-            if paint || leaf.is_some() && f != self.layout {
+            if (paint || count_changed) && !reuse {
                 face.paint(cx, &f, leaf)?;
+            }
+            if turn && !start {
+                // A page can come back before its initial fade has finished.
+                fade(&face.layer.visual, None, 1., Duration::ZERO, Duration::ZERO)?;
             }
             if let Some(l) = leaf.filter(|_| sides) {
                 face.label.paint(l.face.w, l.face.h, k, |p| fold::label(&Ui::new(p, st, cx.ctx), &f, l))?;
+                // A reused label may still be fading from a previous turn.
+                if turn {
+                    fade(&face.label.visual, None, 1., Duration::ZERO, Duration::ZERO)?;
+                }
                 // Let the outgoing sheet narrow before its label appears.
                 if !start && !self.reduced && self.layout.open == i {
-                    fade(&face.label.visual, Some(0.), 1., Duration::from_millis(110), Duration::from_millis(115))?;
+                    fade(&face.label.visual, Some(0.), 1., Duration::from_millis(95), Duration::from_millis(65))?;
                 }
             }
+            let over = st.desktops.hover == Some(i);
+            if turn || over != (self.hover == Some(i)) || self.reduced && over {
+                let lift = if over && !self.reduced { -4. * k } else { 0. };
+                go(&face.label.visual, h!("Offset.Y"), None, lift, cx.motion.feedback(), Duration::ZERO)?;
+            }
             if geometry && !prepare {
+                if !restack && !paint && !self.reduced && face.paths.iter().zip(to).all(|(path, end)| path.target == end) {
+                    continue;
+                }
                 if start && !returning {
                     face.paths = pose(&self.full, i).unwrap_or(to).map(|v| Curve::travel((v, 0.), v, 0., 0.));
                 }
@@ -234,7 +320,13 @@ impl Rack {
                 }
             }
         }
-        self.add.visual.SetOffset(Vector3 { X: f.add.x * k, Y: (f.add.y - f.stage.y) * k, Z: 0. })?;
+        self.hover = st.desktops.hover;
+        if restack || paint || self.layout.add.y != f.add.y {
+            self.add.visual.StopAnimation(h!("Offset.X"))?;
+            self.add.visual.SetOffset(Vector3 { X: f.add.x * k, Y: (f.add.y - f.stage.y) * k, Z: 0. })?;
+        } else if self.layout.add.x != f.add.x {
+            go(&self.add.visual, h!("Offset.X"), None, f.add.x * k, cx.motion.feedback(), Duration::ZERO)?;
+        }
         if !prepare && (start || returning || turn && self.reduced) {
             self.light(if returning { None } else { Some(0.) }, 1., Duration::from_millis(if self.reduced { 65 } else { 120 }), Duration::ZERO)?;
         }
@@ -251,6 +343,23 @@ impl Rack {
         Ok(())
     }
 
+    /// Start unfolding under the live windows while Explorer confirms the switch.
+    /// A refusal retargets the same curves to the chooser in place().
+    pub fn begin_open(&mut self, k: f32) -> Result<()> {
+        if self.reduced || self.closing.is_some() || self.advancing {
+            return Ok(());
+        }
+        self.advancing = true;
+        let now = Instant::now();
+        for face in &mut self.faces {
+            if let (Some(at), Some(end)) = (pose(&self.layout, face.index), pose(&self.full, face.index)) {
+                let part = std::array::from_fn(|i| at[i] + (end[i] - at[i]) * 0.28);
+                face.aim(part, self.full.stage.h, k, TURN, now)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn step_back(&mut self, time: Duration) -> Result<()> {
         self.away = true;
         self.light(None, 0., time, Duration::ZERO)
@@ -261,6 +370,7 @@ impl Rack {
             return Ok(());
         }
         let now = Instant::now();
+        self.advancing = false;
         if !self.reduced && unfold {
             for face in &mut self.faces {
                 if let Some(to) = pose(&self.full, face.index) {

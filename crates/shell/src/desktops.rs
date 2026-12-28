@@ -352,6 +352,9 @@ impl App {
             return;
         }
         if !new && d.here() {
+            if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == self.st.monitor) {
+                s.return_here(d.at);
+            }
             return self.close(true);
         }
         // Windows goes along with a window that comes forward. Left to itself it likes to give the keyboard to a hidden
@@ -360,6 +363,11 @@ impl App {
         let target = if new { None } else { Some(d.list[d.shown].id) };
         let ticket = Arc::new(AtomicBool::new(false));
         self.st.desktops.pending = Some(ticket.clone());
+        if !new {
+            if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == self.st.monitor) {
+                s.begin_open();
+            }
+        }
         if let Some(h) = choice {
             wins::activate(h);
         }

@@ -1257,13 +1257,21 @@ impl App {
             Key::Switch(back) => {
                 // A previous SwitchDone can have been queued ahead of this press.
                 keys::SWITCHING.store(true, Relaxed);
-                if self.st.switch_mode != SwitchMode::AltTab {
+                let first = self.st.switch_mode != SwitchMode::AltTab;
+                // Count window enumeration towards the tap interval. Board has its own handoff timer.
+                if self.board.is_none() {
+                    if let Some((when, reveal)) = switch_plan(self.st.switch_mode, self.panel() == Some(&What::Switcher), Instant::now()) {
+                        self.switch_reveal = reveal;
+                        self.at(Tick::Switcher, when);
+                    }
+                }
+                if first {
                     self.begin_switch(SwitchMode::AltTab);
-                    // A quick press switches at once, without showing anything.
-                    self.after(Tick::Switcher, 90);
                 }
                 self.choose(if back { -1 } else { 1 });
-                self.get_ready();
+                if first && !self.st.switch.is_empty() && keys::alt_held() {
+                    self.get_ready();
+                }
             }
             Key::SwitchKey(k) if self.st.switch_mode == SwitchMode::AltTab => self.switch_key(VIRTUAL_KEY(k), win::held(VK_SHIFT)),
             Key::SwitchDone if self.st.switch_mode == SwitchMode::AltTab => self.accept_switch(),
@@ -1361,9 +1369,20 @@ impl App {
         if self.st.switch_mode != SwitchMode::AltTab || !keys::SWITCHING.load(Relaxed) || self.board.is_some() {
             return;
         }
-        // A key-up can go to another desktop. Check only while Alt+Tab is in progress.
-        if !keys::alt_held() {
-            return self.key(keys::Key::SwitchDone);
+        // A key-up can go to another desktop. Recheck Alt before both preparation and presentation.
+        match switch_step(self.switch_reveal, keys::alt_held(), Instant::now()) {
+            SwitchStep::Accept => return self.key(keys::Key::SwitchDone),
+            SwitchStep::Prepare(at) => {
+                self.at(Tick::Switcher, at);
+                if !self.switch_all.is_empty() {
+                    let id = self.here();
+                    if let Some(screen) = self.screens.iter_mut().find(|s| s.m.id == id) {
+                        screen.prepare_alt_tab(&self.st, self.motion);
+                    }
+                }
+                return;
+            }
+            SwitchStep::Show => self.switch_reveal = None,
         }
         if !self.switch_all.is_empty() && self.panel() != Some(&What::Switcher) {
             self.open(What::Switcher, Some(self.here()), None);
@@ -1386,6 +1405,10 @@ impl App {
             ticket.store(true, Relaxed);
         }
         self.cancel(Tick::Switcher);
+        self.switch_reveal = None;
+        for screen in &mut self.screens {
+            screen.staged_switcher = None;
+        }
         self.cancel(Tick::Board);
         self.board = None;
         if self.st.switch_mode == SwitchMode::AltTab {
@@ -1396,6 +1419,9 @@ impl App {
         self.switch_all.clear();
     }
     fn switch_key(&mut self, k: VIRTUAL_KEY, shift: bool) {
+        if matches!(k, VK_TAB | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_DELETE) && self.switch_reveal.take().is_some() {
+            self.later(Tick::Switcher, 0);
+        }
         let filter = !self.st.draft(Field::Filter).is_empty();
         match k {
             VK_ESCAPE => return self.cancel_switch(),
@@ -1465,6 +1491,7 @@ impl App {
         self.st.selected = 0;
         self.dirty |= topic::VIEW | topic::EDIT;
         if self.waiting(Tick::Switcher) {
+            self.switch_reveal = None;
             self.later(Tick::Switcher, 0);
         }
     }
@@ -1549,6 +1576,30 @@ fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<P
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
 
+// Both appointments count from the first Tab. Never add another wait after a slow enumeration or paint.
+fn switch_plan(mode: SwitchMode, visible: bool, now: Instant) -> Option<(Instant, Option<Instant>)> {
+    match mode {
+        SwitchMode::AltTab if visible => None,
+        SwitchMode::AltTab => Some((now, None)),
+        _ => Some((now + Duration::from_millis(60), (!visible).then_some(now + Duration::from_millis(90)))),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SwitchStep {
+    Accept,
+    Prepare(Instant),
+    Show,
+}
+
+fn switch_step(reveal: Option<Instant>, held: bool, now: Instant) -> SwitchStep {
+    match reveal {
+        _ if !held => SwitchStep::Accept,
+        Some(at) if now < at => SwitchStep::Prepare(at),
+        _ => SwitchStep::Show,
+    }
+}
+
 fn switch_tiles<'a>(spots: impl Iterator<Item = (Rect, &'a Act)>) -> Vec<Rect> {
     // The chosen tile grows, but its centre stays in the row.
     spots.filter(|s| matches!(s.1, Act::Window(_))).map(|s| s.0.center(0.0, 0.0)).collect()
@@ -1585,6 +1636,33 @@ mod tests {
         assert_eq!(first_tray(controls.into_iter()), None);
         let icons = [(Place::Chrome(1), &Act::Tray(3)), (Place::Chrome(2), &Act::Tray(6))];
         assert_eq!(first_tray(controls.into_iter().chain(icons)), Some(Place::Chrome(1)));
+    }
+
+    #[test]
+    fn alt_tab_prepares_at_60_but_does_not_present_a_tap() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (prepare, reveal) = switch_plan(SwitchMode::Idle, false, start).unwrap();
+        assert_eq!(prepare, at(60));
+        for ms in [0, 35, 59, 60, 75, 89, 90, 125] {
+            assert_eq!(switch_step(reveal, false, at(ms)), SwitchStep::Accept);
+        }
+        for ms in [60, 75, 89] {
+            assert_eq!(switch_step(reveal, true, at(ms)), SwitchStep::Prepare(at(90)));
+        }
+        for ms in [90, 140] {
+            assert_eq!(switch_step(reveal, true, at(ms)), SwitchStep::Show);
+        }
+    }
+
+    #[test]
+    fn alt_tab_repeat_and_windows_handoff_skip_the_tap_interval() {
+        let now = Instant::now();
+        assert_eq!(switch_plan(SwitchMode::AltTab, false, now), Some((now, None)));
+        assert_eq!(switch_plan(SwitchMode::AltTab, true, now), None);
+        assert_eq!(switch_plan(SwitchMode::WinTab, true, now).unwrap().1, None);
+        assert_eq!(switch_step(None, true, now), SwitchStep::Show);
+        assert_eq!(switch_step(None, false, now), SwitchStep::Accept);
     }
 
     #[test]

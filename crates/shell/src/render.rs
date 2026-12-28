@@ -954,10 +954,22 @@ fn folding_sheets_keep_only_the_shown_windows_and_reverse_without_a_window() -> 
     let mut st = demo(true, None, None);
     desktops::sample(&gfx, &mut st, 4)?;
     let local = st.wins.clone();
+    crate::win::register()?;
+    let monitor = smooth_platform::util::Monitor { id: 1, x: 0, y: 0, w: 1920, h: 1200, scale, name: String::new(), primary: true };
+    let mut overlay = crate::overlay::Overlay::new(&gfx, &st, &monitor)?;
     for reduced in [false, true] {
+        use crate::overlay::Over;
+        let motion = smooth_motion::Motion { reduced, ..Default::default() };
+        for destination in [Some((1100., 400.)), None] {
+            overlay.pick_tab(&st, motion, &local[0], 400., 300.)?;
+            for (x, over) in [(420., Over::Nothing), (1200., Over::Desktop), (600., Over::Nothing), (1200., Over::Desktop)] {
+                overlay.carry_tab(&st, motion, x, 400., over)?;
+            }
+            overlay.land_tab(motion, destination)?;
+        }
         let mut rack = None::<Rack>;
         let mut surface = None::<Surface>;
-        for (i, hover) in [(1, None), (1, Some(2)), (2, None), (3, None), (1, None)] {
+        for (i, hover) in [(1, None), (1, Some(2)), (1, Some(3)), (1, Some(2)), (1, None), (2, None), (1, None), (2, None), (3, None), (1, None)] {
             st.desktops.shown = i;
             st.desktops.hover = hover;
             st.switch = st.switch_windows().iter().map(|w| w.hwnd).collect();
@@ -968,7 +980,13 @@ fn folding_sheets_keep_only_the_shown_windows_and_reverse_without_a_window() -> 
                 rack = Some(Rack::prepare(&cx)?);
             }
             let rack = rack.as_mut().unwrap();
+            let returning = !start && rack.layout.open == 2 && i == 1;
+            let before = gfx.work.get().0;
             rack.place(&cx, views::topic::EDIT, start, false)?;
+            if returning {
+                // The backdrop and three labels can change. None of the four wallpapers need repainting.
+                assert!(gfx.work.get().0 - before <= 4);
+            }
             let r = rack.layout.sheet;
             if start && !reduced {
                 surface = Some(Surface::blank(&cx, &style, (1920., 1200.), &What::Switcher, r, (0.5, 0.5))?);
@@ -995,8 +1013,18 @@ fn folding_sheets_keep_only_the_shown_windows_and_reverse_without_a_window() -> 
                 let (x, y) = leaf.place(stage, leaf.face.w / 2., leaf.face.h - 38.);
                 assert_eq!(views::fold::icon_at(&st, ctx, x, y), st.desk_windows(leaf.index).last().map(|w| (w.hwnd, leaf.index)));
             }
-            assert!(page.out.spots.iter().any(|s| matches!(s.act, Act::GoDesktop)));
+            assert!(matches!(at(rect(r.cx(), r.bottom() - 15., 2., 2.)), Act::GoDesktop));
+            for spot in &page.out.spots {
+                if matches!(spot.act, Act::Window(_) | Act::Field(Field::Filter) | Act::RenameDesktop) {
+                    assert!(std::ptr::eq(at(spot.r.offset(r.x, r.y)), &spot.act));
+                }
+            }
             if start {
+                // A rejected switch keeps the chooser interactive. A second click can still land.
+                rack.begin_open(scale)?;
+                rack.place(&cx, views::topic::VIEW, false, false)?;
+                assert!(rack.closing.is_none());
+                rack.begin_open(scale)?;
                 rack.close(scale, true, Duration::ZERO, Duration::from_millis(210))?;
                 rack.place(&cx, views::topic::VIEW, true, false)?;
                 assert!(rack.closing.is_none());

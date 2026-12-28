@@ -3,6 +3,16 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.8.3
+
+- Tap Alt+Tab to switch without flashing the window list. Hold Alt to see the list and previews together. A second Tab skips the wait.
+- Click the background of a desktop in Win+Tab to open it. Moving between desktops and dragging windows now follows the pointer more closely.
+- Start keeps PowerShell variants and secondary shortcuts out of the app grid. You can still search for them. Recent files are off by default for new settings.
+- Search puts relevant Windows settings higher and skips generated build files. Try typing "reso" for Display resolution.
+- Smooth keeps animations on even if Windows effects are off. Set `animate = false` under `[look]` in Smooth to reduce motion.
+- Taskbar highlights center on unopened apps and expand when a running mark appears. Square icons have more space around them.
+- The battery and percentage turn green on external power, even when charging pauses.
+
 ## 0.8.2
 
 - Smooth takes far less memory while it rests. A minute and a half after Start, Win+Tab and Quick settings were open it holds 17 MB,

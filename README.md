@@ -81,7 +81,7 @@ mode, colour picker, night light, and the icons other programs keep in the notif
 ![Light theme: weather, home panel and Start](docs/images/light.jpg)
 
 Colours follow the wallpaper. There is a dark and a light theme, English and Polish, keyboard control everywhere, names
-and values for screen readers, and no movement when Windows is told to show no animations.
+and values for screen readers. Smooth controls motion independently through `look.animate`.
 
 | Keys | |
 |---|---|

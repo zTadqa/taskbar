@@ -1161,7 +1161,7 @@ impl Page {
             f.squeeze(by, on)?;
         }
         let time = cx.motion.bloom();
-        let Some(((x, y), (r, q))) = at.zip(self.spot(p).and_then(|s| Some((s.r, s.glow?)))).filter(|_| !time.is_zero()) else { return Ok(()) };
+        let Some(((x, y), (r, q))) = at.zip(self.spot(p).and_then(|s| Some((s.glow_rect(), s.glow?)))).filter(|_| !time.is_zero()) else { return Ok(()) };
         let c = cx.st.pal.glow;
         let light = c.alpha((c.a * 3.2).min(0.5));
         // Above what is painted, below what moves.
@@ -1194,7 +1194,16 @@ impl Page {
                 return hit.map(Place::Body);
             }
         }
-        self.out.spots.iter().rposition(|s| s.r.contains(x, y)).map(Place::Chrome)
+        let mut wallpaper = None;
+        for (i, s) in self.out.spots.iter().enumerate().rev() {
+            if s.r.contains(x, y) {
+                if !matches!(s.act, Act::GoDesktop) {
+                    return Some(Place::Chrome(i));
+                }
+                wallpaper = Some(Place::Chrome(i));
+            }
+        }
+        wallpaper
     }
     pub fn spot(&self, p: Place) -> Option<&Spot> {
         match p {
@@ -1259,7 +1268,7 @@ impl Page {
 
     pub fn glint(&mut self, cx: &Cx, at: Option<(f32, f32)>) -> Result<()> {
         let over = at.and_then(|(x, y)| {
-            let spot = self.out.spots.iter().find(|s| matches!(s.act, Act::Window(_) | Act::Field(Field::Filter) | Act::GoDesktop) && s.r.contains(x, y))?;
+            let spot = self.out.spots.iter().find(|s| matches!(s.act, Act::Window(_) | Act::Field(Field::Filter)) && s.r.contains(x, y))?;
             // A pill has round ends; a picture of a window has its own corners.
             let q = if matches!(spot.act, Act::Window(_)) { crate::ui::SHOT + 2.0 } else { spot.r.h / 2.0 };
             Some((spot.r, q, x, y))
@@ -1292,12 +1301,14 @@ impl Page {
 
     pub fn hover(&mut self, cx: &Cx, p: Option<Place>) -> Result<()> {
         let k = cx.scale;
-        let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
+        let spot = p.and_then(|p| self.spot(p));
+        let app = spot.is_some_and(|s| s.drag.is_some());
+        let glow = p.and_then(|p| spot.and_then(|s| Some((p, s.glow_rect(), s.glow?))));
         let (time, spring) = (cx.motion.content_in().mul_f32(0.6), cx.motion.feedback());
         // Within a list the highlight slides, across the page it does not.
         let near = |f: &Frame, r: Rect| {
             spring.filter(|_| {
-                f.at().is_some_and(|a| (a.w - r.w).abs() < 1.0 && (a.cx() - r.cx()).abs().min((a.cy() - r.cy()).abs()) < 1.0 && (a.cx() - r.cx()).hypot(a.cy() - r.cy()) < r.w.max(r.h) * 1.6)
+                f.at().is_some_and(|a| (app || (a.w - r.w).abs() < 1.0) && (a.cx() - r.cx()).abs().min((a.cy() - r.cy()).abs()) < 1.0 && (a.cx() - r.cx()).hypot(a.cy() - r.cy()) < r.w.max(r.h) * 1.6)
             })
         };
         let mut done = [false; 2];
@@ -1342,7 +1353,7 @@ impl Page {
         if *w == What::Switcher {
             return Ok(());
         }
-        let Some((p, r, q)) = p.and_then(|p| self.spot(p).map(|s| (p, s.r, s.glow.unwrap_or(10.0)))) else { return Ok(()) };
+        let Some((p, r, q)) = p.and_then(|p| self.spot(p).map(|s| (p, s.glow_rect(), s.glow.unwrap_or(10.0)))) else { return Ok(()) };
         let k = cx.scale;
         let (line, col) = if matches!(w, What::Windows(_) | What::Carried(_)) { (0.0, cx.st.pal.accent.alpha(0.22)) } else { ((2.0 * k).round(), cx.st.pal.accent) };
         let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), line, col);

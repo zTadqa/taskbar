@@ -308,7 +308,7 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Scroll long titles"), "", cfg.look.marquee, |c| c.look.marquee ^= true);
             l.toggle(tr("Colour from the album cover"), "", cfg.look.album_colour, |c| c.look.album_colour ^= true);
             if !st.moves() {
-                l.note(tr("Animation effects are switched off in Windows, so everything appears at once here too."));
+                l.note(tr("Reduced motion"));
             }
         }
         Page::Bar => {

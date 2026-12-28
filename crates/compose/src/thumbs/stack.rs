@@ -84,10 +84,10 @@ fn home(screen: Screen, window: RECT, frame: RECT) -> Pose {
 }
 
 impl Sheet {
-    fn new(tree: &Tree, win: HWND, src: isize, screen: Screen, tile: Option<Rect>) -> Result<Self> {
+    fn new(tree: &Tree, win: HWND, src: isize, screen: Screen, tile: Option<Rect>, shape: Option<Shape>) -> Result<Self> {
         let source = HWND(src as _);
         let dev = &tree.dev;
-        let Shape { window, frame, border, round } = Shape::of(win, source);
+        let Shape { window, frame, border, round } = shape.unwrap_or_else(|| Shape::of(win, source));
         let whole = RECT { left: 0, top: 0, right: window.right - window.left, bottom: window.bottom - window.top };
         if frame.right <= frame.left || frame.bottom <= frame.top || whole.right <= 0 || whole.bottom <= 0 {
             return Err(E_INVALIDARG.into());
@@ -219,6 +219,9 @@ impl Stack {
             return Ok(());
         }
         let reverse = self.returning && self.waiting.is_none();
+        if reverse {
+            self.browsing = false;
+        }
         self.returning = false;
         self.chosen = None;
         self.waiting = None;
@@ -264,6 +267,16 @@ impl Stack {
         Ok(())
     }
 
+    pub fn previewing(&self) -> bool {
+        self.browsing && !self.returning
+    }
+
+    /// Opening the current desktop requires no Explorer handoff, even after browsing.
+    pub fn cancel(&mut self, thumbs: &mut Thumbs) -> Result<()> {
+        self.browsing = false;
+        self.close(thumbs, None)
+    }
+
     pub fn close(&mut self, thumbs: &mut Thumbs, chosen: Option<isize>) -> Result<()> {
         self.returning = true;
         self.chosen = chosen;
@@ -287,11 +300,20 @@ impl Stack {
         // wholly behind another window would only be seen in passing, so it stays with its tile.
         let turn = first && self.browsing;
         let (mut seen, mut behind) = (vec![], vec![]);
-        let (top, rest): (Vec<&Source>, Vec<&Source>) = self.order.iter().partition(|s| self.chosen == Some(s.hwnd));
-        for s in top.into_iter().chain(rest) {
-            let f = Shape::of(win, HWND(s.hwnd as _)).frame;
+        // Query each window at most once per flight. A parked window needs no coverage test.
+        let mut shapes: Vec<_> = self.order.iter().map(|_| None).collect();
+        let top = self.order.iter().position(|s| self.chosen == Some(s.hwnd));
+        for i in top.into_iter().chain((0..self.order.len()).filter(|i| Some(*i) != top)) {
+            let s = &self.order[i];
+            if turn || s.minimized && Some(i) != top {
+                behind.push(s.hwnd);
+                continue;
+            }
+            let shape = Shape::of(win, HWND(s.hwnd as _));
+            let f = shape.frame;
+            shapes[i] = Some(shape);
             let r = rect(f.left as f32, f.top as f32, (f.right - f.left) as f32, (f.bottom - f.top) as f32);
-            if turn || s.minimized && self.chosen != Some(s.hwnd) || covered(r, &seen) {
+            if covered(r, &seen) {
                 behind.push(s.hwnd);
             } else {
                 seen.push(r);
@@ -300,12 +322,12 @@ impl Stack {
         flight.sheets.retain(|s| !s.small || behind.contains(&s.source));
         // A restored window has a place to go to now.
         flight.sheets.retain(|s| !(self.chosen == Some(s.source) && self.order.iter().any(|o| o.hwnd == s.source && o.minimized)));
-        for src in &self.order {
+        for (src, shape) in self.order.iter().zip(shapes) {
             if flight.sheets.iter().any(|s| s.source == src.hwnd) || src.minimized && src.tile.w <= 0.0 || unsafe { !IsWindow(Some(HWND(src.hwnd as _))).as_bool() } {
                 continue;
             }
             // One window that will not have its picture taken must not cost the others their movement.
-            if let Ok(sheet) = Sheet::new(tree, win, src.hwnd, self.screen, (behind.contains(&src.hwnd) && src.tile.w > 0.0).then_some(src.tile)) {
+            if let Ok(sheet) = Sheet::new(tree, win, src.hwnd, self.screen, (behind.contains(&src.hwnd) && src.tile.w > 0.0).then_some(src.tile), shape) {
                 flight.sheets.push(sheet);
             }
         }
@@ -315,7 +337,13 @@ impl Stack {
         let dev = tree.dev.clone();
         let target = tree.target.clone();
         let now = Instant::now();
-        let mut duration = if self.returning { CLOSE } else { OPEN };
+        let mut duration = if self.returning {
+            CLOSE
+        } else if turn {
+            lift::RISE
+        } else {
+            OPEN
+        };
         unsafe { flight.root.RemoveAllVisuals()? };
         // With no reference visual, TRUE puts the next sheet behind all its siblings.
         for sheet in &mut flight.sheets {

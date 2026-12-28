@@ -81,8 +81,8 @@ pub fn controls(ui: &mut Ui) {
     if head.w >= w {
         ui.text(&count, head.offset(0., 3.), 14.5, 400, dim);
     }
-    let foot = rect(0., a.h - 64. * k, a.w, 42. * k);
-    button(ui, &f, foot, tr("Open"), Act::GoDesktop);
+    // Keep window spots first for fast selection changes. The wallpaper is a fallback hit.
+    ui.spot(a, tr("Open"), 0., Act::GoDesktop).glow = None;
     if st.switch.is_empty() {
         let q = !st.draft(Field::Filter).is_empty();
         let next = q.then(|| st.next_hit()).flatten();
@@ -172,16 +172,15 @@ pub fn leaf(p: &Painter, st: &State, f: &Fold, l: Leaf) {
     let dark = st.pal.dark;
     wall(p, st, f, l.face, Look::Sharp, l.index, 16.);
     let shade = if dark { rgb(0x02061a) } else { Color::WHITE };
-    let k = if st.desktops.hover == Some(l.index) { 0.55 } else { 1. };
     let (top, bottom) = if dark { (0.60, 0.5) } else { (0.82, 0.55) };
-    p.fill_gradient(a, 16., &[(0., shade.alpha(k * top)), (0.30, shade.alpha(0.)), (0.62, shade.alpha(0.)), (1., shade.alpha(k * bottom))], false);
+    p.fill_gradient(a, 16., &[(0., shade.alpha(top)), (0.30, shade.alpha(0.)), (0.62, shade.alpha(0.)), (1., shade.alpha(bottom))], false);
     let (wash, left, right) = match (dark, l.angle > 0.) {
         (true, true) => (shade, 0.50, 0.32),
         (true, false) => (Color::WHITE, 0.12, 0.02),
         (false, true) => (rgb(0x0a1f4a), 0.24, 0.12),
         (false, false) => (Color::WHITE, 0.12, 0.12),
     };
-    p.fill_gradient(a, 16., &[(0., wash.alpha(left * k)), (1., wash.alpha(right * k))], true);
+    p.fill_gradient(a, 16., &[(0., wash.alpha(left)), (1., wash.alpha(right))], true);
     edge(p, a, 16., dark);
 }
 

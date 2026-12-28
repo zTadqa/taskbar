@@ -130,6 +130,8 @@ pub struct Spot {
     pub role: Role,
     /// Corner radius of the hover highlight; `None`: no highlight.
     pub glow: Option<f32>,
+    /// Keep the full hit target when the highlight fits more closely around the icon.
+    pub glow_inset: f32,
     /// A slider's value.
     pub value: f32,
     /// Shown in a bubble while hovering.
@@ -140,6 +142,12 @@ pub struct Spot {
     pub take: Option<u64>,
     /// The sprite that gives way when this is pressed.
     pub pic: Option<String>,
+}
+
+impl Spot {
+    pub fn glow_rect(&self) -> Rect {
+        self.r.inset(self.glow_inset, self.glow_inset)
+    }
 }
 
 /// A picture that keeps its identity between redraws, so it can glide to its new place.
@@ -407,6 +415,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             detail: String::new(),
             role: Role::Button,
             glow: Some(glow),
+            glow_inset: 0.0,
             value: 0.0,
             tip: None,
             drag: None,

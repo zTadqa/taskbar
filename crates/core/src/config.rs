@@ -181,7 +181,7 @@ pub struct Look {
     pub speed: MotionSpeed,
     pub marquee: bool,
     pub album_colour: bool,
-    /// Move even when Windows is told to show no animations.
+    /// Smooth motion independently of the Windows animation setting.
     pub animate: bool,
     /// Clearer glass with a line of light along its top edge.
     pub gloss: bool,
@@ -402,7 +402,7 @@ impl Default for Look {
             speed: MotionSpeed::Normal,
             marquee: true,
             album_colour: true,
-            animate: false,
+            animate: true,
             gloss: false,
             shadow: false,
             rim: false,
@@ -447,7 +447,7 @@ impl Default for WeatherCfg {
 }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { engine: Engine::Google, files: true, recent: true, all_apps: true }
+        Self { engine: Engine::Google, files: true, recent: false, all_apps: true }
     }
 }
 impl Default for Alerts {

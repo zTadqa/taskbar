@@ -123,11 +123,21 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
     let score = search::scorer(q);
+    let settings = matches!(q.to_lowercase().as_str(), "settings" | "setting" | "windows settings" | "windows setting" | "cài đặt" | "cai dat" | "cài đặt windows" | "cai dat windows");
+    if settings {
+        v.push(hit(tr("Windows settings"), "", IconRef::Glyph(g::SETTINGS), tr("Settings"), Act::Url("ms-settings:".into()), 2000));
+    }
     for a in &st.apps {
+        if settings && a.name.eq_ignore_ascii_case("settings") {
+            continue;
+        }
         if let Some(s) = score(&a.name) {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
-            v.push(app_hit(st, &a.id, s + known));
+            // A word in a setting ("reso" in "Display resolution") beats a partial tool name.
+            let secondary = !crate::views::start::primary(a) && !a.name.eq_ignore_ascii_case(q);
+            let rank = if secondary && words.len() == 1 { (s - 300).max(61) } else { s };
+            v.push(app_hit(st, &a.id, rank + known));
         }
     }
     let commands: [(&'static str, char, Act); 13] = [
@@ -154,8 +164,10 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         }
     }
     let page = page_score(&subject(q));
+    let mut strong_setting = false;
     for p in PAGES {
         if let Some(s) = page(p) {
+            strong_setting |= s >= 500;
             v.push(hit(tr(p.name), tr("Windows settings"), IconRef::Glyph(p.icon), tr("Settings"), Act::Url(p.url.into()), s));
         }
     }
@@ -163,7 +175,8 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         for w in &st.wins {
             if let Some(s) = score(&w.title).filter(|s| *s > 100) {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
-                v.push(hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70));
+                let rank = if strong_setting && !w.title.eq_ignore_ascii_case(q) { (s - 70).min(490) } else { s - 70 };
+                v.push(hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), rank));
             }
         }
     }
@@ -254,6 +267,25 @@ mod tests {
         assert!(all.len() > 300);
         let missing: Vec<_> = all.iter().filter(|t| !smooth_core::i18n::known(t)).collect();
         assert!(missing.is_empty(), "{missing:?}");
+    }
+    #[test]
+    fn settings_beat_partial_tool_names_but_exact_apps_still_win() {
+        let mut st = state();
+        st.apps.push(smooth_platform::apps::App { id: "resmon".into(), name: "Resource Monitor".into(), target: r"C:\Windows\System32\perfmon.exe".into(), ..Default::default() });
+        let files = [file_hit(&smooth_platform::files::Hit { name: "resource.txt".into(), path: r"C:\resource.txt".into(), folder: false })];
+        for q in ["reso", "resolution", "screen reso", "display settings", "độ phân giải màn hình"] {
+            let hits = refresh(&st, q, &files);
+            assert!(matches!(&hits[0].act, Act::Url(u) if u == "ms-settings:display"), "{q}: {}", hits[0].title);
+        }
+        assert_eq!(results(&st, "reso")[0].title, "Display resolution");
+        for q in ["resource", "resource monitor"] {
+            assert!(matches!(&results(&st, q)[0].act, Act::Launch(id) if id == "resmon"));
+        }
+        st.wins.push(smooth_platform::wins::Win { hwnd: 7, title: "Resource Monitor".into(), aumid: String::new(), exe: String::new(), pid: 1, minimized: false, monitor: 1, size: (800, 600) });
+        assert_eq!(results(&st, "reso")[0].title, "Display resolution");
+        for q in ["settings", "windows settings", "cài đặt", "cai dat"] {
+            assert!(matches!(&results(&st, q)[0].act, Act::Url(u) if u == "ms-settings:"), "{q}");
+        }
     }
     #[test]
     fn settings_of_windows_are_found_by_other_words() {

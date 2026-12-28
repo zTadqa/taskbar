@@ -299,9 +299,9 @@ pub enum IconRef {
 }
 
 impl State {
-    /// Windows shows animations, or these settings want them here regardless.
+    /// Smooth has its own motion preference, independent of Windows effects.
     pub fn moves(&self) -> bool {
-        self.look.animations || self.cfg.look.animate
+        self.cfg.look.animate
     }
 }
 
@@ -846,6 +846,16 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motion_does_not_follow_windows_effects() {
+        let look = os::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        assert!(st.moves());
+        st.look.animations = true;
+        assert!(st.moves());
+        st.cfg.look.animate = false;
+        assert!(!st.moves());
+    }
     #[test]
     fn one_app_comes_back_and_the_others_stay_behind_the_glass() {
         let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };

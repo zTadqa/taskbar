@@ -21,10 +21,10 @@ const INNER: f32 = 11.0;
 pub const SLIT: f32 = 16.0;
 pub const SLIT_OPEN: f32 = 72.0;
 pub const SLIT_ROUND: f32 = 8.0;
-/// The highlight around every app, whatever the size of its icon.
+/// The hit target stays fixed while an app opens or closes.
 const PLACE: f32 = 40.0;
 const FOLDER: f32 = 33.0;
-/// Start and the apps stand on one line, a little above the middle: there are marks under them.
+/// Leave space below running apps for the mark.
 const RISE: f32 = 1.0;
 /// The sprite of the mark, among those of the apps.
 const START: &str = "start:";
@@ -251,12 +251,14 @@ pub fn volume_glyph(st: &State) -> char {
         _ => g::VOLUME[3],
     }
 }
-pub fn battery_glyph(b: &smooth_platform::power::Battery) -> char {
-    let i = (b.percent as usize + 5) / 10;
-    if b.plugged {
-        g::CHARGING[i.min(10)]
+pub fn battery_indicator(b: &smooth_platform::power::Battery, c: &Palette) -> (char, Option<Color>) {
+    let i = ((b.percent as usize + 5) / 10).min(10);
+    // Windows can pause charging at a battery limit while the laptop still runs on AC.
+    if b.plugged || b.charging {
+        let green = if c.dark { c.good } else { rgb(0x005d31) };
+        (g::CHARGING[i], Some(green))
     } else {
-        g::BATTERY[i.min(10)]
+        (g::BATTERY[i], None)
     }
 }
 
@@ -443,9 +445,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
                 if let Some(b) = &st.battery {
                     f.gap(8.0);
-                    f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
+                    let (glyph, tint) = battery_indicator(b, &c);
+                    f.icon(glyph, 17.0, tint.unwrap_or(if b.percent <= 10 { c.bad } else { c.text }));
                     f.gap(3.0);
-                    f.sized(&format!("{}%", b.percent), "88%", 12.5, 400, c.dim);
+                    f.sized(&format!("{}%", b.percent), "88%", 12.5, 400, tint.unwrap_or(c.dim));
                 }
             });
             if st.cfg.bar.memory {
@@ -578,6 +581,25 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
     }
 }
 
+fn app_icon_size(size: f32, image: &smooth_compose::Bitmap) -> f32 {
+    // Full tiles need a gutter even at the peak of the hover zoom, above the running mark.
+    if image.fills_corners() {
+        (size * 0.9).round().clamp(smooth_core::config::Bar::ICON_SIZE_MIN, 24.0)
+    } else {
+        size
+    }
+}
+
+fn task_icon(slot: Rect, size: f32, running: bool) -> (Rect, f32) {
+    let icon = slot.center(size, size);
+    if running {
+        (icon.offset(0.0, -RISE), 0.0)
+    } else {
+        // Keep a margin for the largest zoomed icons without changing the clickable area.
+        (icon, ((30.0 - size) / 2.0).clamp(1.0, 2.0))
+    }
+}
+
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     let icon = st.cfg.bar.icon_size;
@@ -601,19 +623,21 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "tab", "tabs", ["karta", "karty", "kart"])) };
+            let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
+            let (size, draw) = match ui.st.icon(key) {
+                Some(b) => (app_icon_size(icon, &b), Drawn::Icon(b, 1.0)),
+                None => (icon, Drawn::Letter(name.clone())),
+            };
+            let running = !t.windows.is_empty();
+            let (icon, inset) = task_icon(r, size, running);
             let s = ui.spot(r.center(PLACE, PLACE), &format!("{name}{open}"), INNER, Act::App(t.id.clone()));
+            s.glow_inset = inset;
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-            s.tip = Some(name.clone());
+            s.tip = Some(name);
             s.drag = Some(t.id.clone());
             s.pic = s.drag.clone();
-            let icon = rect(r.cx() - icon / 2.0, r.cy() - icon / 2.0 - RISE, icon, icon);
-            let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
-            let draw = match ui.st.icon(key) {
-                Some(b) => Drawn::Icon(b, 1.0),
-                None => Drawn::Letter(name),
-            };
             ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
-            if !t.windows.is_empty() {
+            if running {
                 let w = if on {
                     16.0
                 } else if t.windows.len() > 1 {
@@ -898,6 +922,66 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unopened_icons_are_centered_until_the_running_mark_appears() {
+        use super::*;
+        let slot = rect(48., 0., SLOT, H);
+        for size in 16..=32 {
+            let (icon, inset) = task_icon(slot, size as f32, false);
+            let glow = slot.center(PLACE, PLACE).inset(inset, inset);
+            assert_eq!(icon.center_point(), glow.center_point());
+            assert_eq!(glow.w, glow.h);
+            assert!(glow.w >= icon.w * 1.16 && glow.w < PLACE);
+            let (open, expanded) = task_icon(slot, size as f32, true);
+            assert_eq!(open, icon.offset(0., -RISE));
+            assert_eq!(expanded, 0.);
+            if size <= 26 {
+                assert_eq!(glow.w, 36.);
+            }
+        }
+    }
+
+    #[test]
+    fn square_tiles_leave_room_for_the_running_mark_on_hover() {
+        use super::*;
+        use smooth_compose::Bitmap;
+        let tile = Bitmap::kept(32, 32, vec![255; 32 * 32 * 4]);
+        let mut inset = vec![255; 32 * 32 * 4];
+        for y in [3, 28] {
+            for x in [3, 28] {
+                inset[4 * (y * 32 + x) + 3] = 0;
+            }
+        }
+        let logo = Bitmap::new(32, 32, inset);
+        let wide = Bitmap::new(32, 16, vec![255; 32 * 16 * 4]);
+        for size in 16..=32 {
+            let size = size as f32;
+            let side = app_icon_size(size, &tile);
+            assert!(side <= size && H / 2.0 - RISE + side * 1.16 / 2.0 <= H - 7.4 - 2.5);
+            assert_eq!(app_icon_size(size, &logo), size);
+            assert_eq!(app_icon_size(size, &wide), size);
+        }
+    }
+
+    #[test]
+    fn power_tint_follows_external_power_even_at_a_charge_limit() {
+        use super::*;
+        for (dark, background) in [(true, rgb(0x414458)), (false, rgb(0xcdd0dd))] {
+            let c = Palette::new(dark, rgb(0x7aa2f7), 0.62);
+            for percent in 0..=100 {
+                let mut b = smooth_platform::power::Battery { percent, plugged: false, charging: false, saver: false, minutes: None };
+                let i = (percent as usize + 5) / 10;
+                assert_eq!(battery_indicator(&b, &c), (g::BATTERY[i], None));
+                for (plugged, charging) in [(true, true), (true, false), (false, true)] {
+                    (b.plugged, b.charging) = (plugged, charging);
+                    let (glyph, tint) = battery_indicator(&b, &c);
+                    assert_eq!(glyph, g::CHARGING[i]);
+                    let green = tint.unwrap();
+                    assert!(green.g > green.r && green.g > green.b && green.contrast(background) >= 4.5);
+                }
+            }
+        }
+    }
     #[test]
     fn codes_are_split_in_half() {
         assert_eq!(super::spaced("482913"), "482 913");

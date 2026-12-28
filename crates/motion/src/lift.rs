@@ -3,12 +3,12 @@
 use crate::Spring;
 
 pub const OPEN: f32 = 0.240;
-pub const CLOSE: f32 = 0.210;
-pub const TURN: f32 = 0.280;
-pub const RISE: f32 = 0.200;
+pub const CLOSE: f32 = 0.180;
+pub const TURN: f32 = 0.230;
+pub const RISE: f32 = 0.165;
 
 pub fn stagger(index: usize) -> f32 {
-    0.060 + 0.018 * index.min(7) as f32
+    0.012 + 0.008 * index.min(6) as f32
 }
 
 #[derive(Clone, Debug)]
@@ -99,7 +99,8 @@ mod tests {
 
     #[test]
     fn turning_delays_only_the_new_windows() {
-        assert_eq!(stagger(0), 0.060);
+        assert_eq!(stagger(0), 0.012);
+        assert!(stagger(100) + RISE <= TURN);
         assert_eq!(stagger(7), stagger(100));
         let wait = stagger(3);
         let x = Curve::travel((16., 0.), 0., wait, wait + RISE);

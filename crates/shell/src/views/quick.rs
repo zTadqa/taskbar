@@ -1,5 +1,5 @@
 //! Quick settings: what the status island grows into.
-use super::bar::{battery_glyph, load_color, net_glyph, percent, volume_glyph};
+use super::bar::{battery_indicator, load_color, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::config::Island;
@@ -326,10 +326,12 @@ fn main(ui: &mut Ui, mut a: Rect, scrolling: bool) {
     if let Some(b) = &st.battery {
         ui.spot(foot, tr("Power"), 12.0, Act::Open(What::Quick(Quick::Power)));
         foot.cut_left(8.0);
-        ui.icon(battery_glyph(b), foot.cut_left(16.0), 16.0, c.dim);
+        let (glyph, tint) = battery_indicator(b, &c);
+        let ink = tint.unwrap_or(c.dim);
+        ui.icon(glyph, foot.cut_left(16.0), 16.0, ink);
         foot.cut_left(7.0);
         let left = b.minutes.map(|m| format!(" · {}", smooth_core::date::span(m as i64 * 60))).unwrap_or_default();
-        ui.text(&format!("{}%{left}", b.percent), foot, 12.5, 400, c.dim);
+        ui.text(&format!("{}%{left}", b.percent), foot, 12.5, 400, ink);
     } else if let Some(m) = st.in_use.microphone.first() {
         ui.icon(g::MIC, foot.cut_left(20.0), 14.0, c.warn);
         foot.cut_left(6.0);
@@ -412,10 +414,11 @@ fn power(ui: &mut Ui, mut a: Rect) {
         ui.card(r);
         r = r.inset(16.0, 0.0);
         let ring = r.cut_left(44.0);
-        let col = if b.percent <= 15 && !b.plugged { c.bad } else { c.good };
+        let (_, tint) = battery_indicator(b, &c);
+        let col = tint.unwrap_or(if b.percent <= 15 { c.bad } else { c.good });
         ui.p.ring(ring.cx(), ring.cy(), 18.0, 4.5, b.percent as f32 / 100.0, col, c.track);
         r.cut_left(12.0);
-        ui.text(&format!("{}%", b.percent), rect(r.x, r.cy() - 21.0, r.w, 22.0), 17.0, 600, c.text);
+        ui.text(&format!("{}%", b.percent), rect(r.x, r.cy() - 21.0, r.w, 22.0), 17.0, 600, tint.unwrap_or(c.text));
         let sub = if b.charging {
             tr("Charging").to_string()
         } else if b.plugged {

@@ -205,6 +205,7 @@ pub struct Bitmap {
     pub h: u32,
     px: Px,
     accent: OnceCell<Option<Color>>,
+    corners: OnceCell<bool>,
     made: Rc<RefCell<Made>>,
 }
 /// Premultiplied BGRA.
@@ -228,13 +229,25 @@ impl Bitmap {
         }
     }
     fn of(w: u32, h: u32, px: Px) -> Rc<Bitmap> {
-        Rc::new(Bitmap { w, h, px, accent: OnceCell::new(), made: Rc::default() })
+        Rc::new(Bitmap { w, h, px, accent: OnceCell::new(), corners: OnceCell::new(), made: Rc::default() })
     }
     fn bgra(&self) -> Cow<'_, [u8]> {
         match &self.px {
             Px::Plain(b) => b.into(),
             Px::Packed(b) => pack::unpack(b, (self.w * self.h * 4) as usize).into(),
         }
+    }
+    /// Sample inside the corners so a small transparent rim or a shadow does not decide the shape.
+    pub fn fills_corners(&self) -> bool {
+        *self.corners.get_or_init(|| {
+            let (w, h) = (self.w as usize, self.h as usize);
+            if w == 0 || h == 0 || w.abs_diff(h) > w.max(h) / 10 {
+                return false;
+            }
+            let px = self.bgra();
+            let (x, y) = (w / 10, h / 10);
+            [y, h - 1 - y].into_iter().all(|row| [x, w - 1 - x].into_iter().all(|col| px[4 * (row * w + col) + 3] >= 192))
+        })
     }
     pub fn accent(&self) -> Option<Color> {
         *self.accent.get_or_init(|| {

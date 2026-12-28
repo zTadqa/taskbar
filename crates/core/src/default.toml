@@ -86,7 +86,7 @@ units = "celsius"
 [search]
 engine = "google"
 files = true
-recent = true
+recent = false
 all_apps = true
 
 [alerts]

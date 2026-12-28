@@ -17,14 +17,115 @@ const LINE: f32 = 34.0;
 pub fn pinned(st: &State) -> &[String] {
     st.cfg.bar.start_pins.as_deref().unwrap_or_else(|| st.pins())
 }
-/// The apps listed below the pins.
-fn listed(st: &State) -> &[smooth_platform::apps::App] {
-    if st.cfg.search.all_apps {
-        &st.apps
-    } else {
-        &[]
+/// Keep secondary shortcuts searchable and pinnable without crowding the app grid.
+pub fn primary(app: &smooth_platform::apps::App) -> bool {
+    let name = app.name.as_str();
+    let path = std::path::Path::new(&app.target);
+    if path.extension().is_some_and(|ext| ["msc", "cmd", "bat", "ps1", "vbs", "py", "pyw", "url", "chm", "html", "txt", "pdf"].iter().any(|x| ext.eq_ignore_ascii_case(x))) {
+        return false;
+    }
+    if matches!(
+        name,
+        "Resource Monitor"
+            | "Event Viewer"
+            | "iSCSI Initiator"
+            | "Windows Tools"
+            | "Performance Monitor"
+            | "Computer Management"
+            | "Debuggable Package Manager"
+            | "Local Security Policy"
+            | "Task Scheduler"
+            | "Services"
+            | "Telemetry Log for Office"
+            | "Windows Defender Firewall with Advanced Security"
+            | "Windows Memory Diagnostic"
+            | "System Configuration"
+            | "System Information"
+            | "Disk Cleanup"
+            | "Defragment and Optimize Drives"
+            | "Windows App Cert Kit"
+            | "Windows Software Development Kit"
+            | "Get Help"
+            | "Get Started"
+            | "Feedback Hub"
+            | "Steam Support Center"
+            | "Git CMD"
+            | "Git GUI"
+    ) {
+        return false;
+    }
+    if ["Install Additional Tools", "Uninstall ", "IDLE (Python", "Application Verifier (", "ODBC Data Sources", "Git FAQs", "Sample ", "Documentation for "].iter().any(|p| name.starts_with(p))
+        || name.contains(" Module Docs")
+        || name.ends_with(" documentation")
+        || name.ends_with(" website")
+        || name.contains("Command Prompt for VS")
+        || name.starts_with("Developer PowerShell for VS")
+        || name.ends_with(" command prompt")
+    {
+        return false;
+    }
+    true
+}
+
+fn listed(st: &State) -> impl Iterator<Item = &smooth_platform::apps::App> {
+    // Keep PowerShell's search ranking intact by filtering only the grid.
+    st.apps.iter().take(if st.cfg.search.all_apps { st.apps.len() } else { 0 }).filter(|app| {
+        if !primary(app) {
+            return false;
+        }
+        let mut words = app.name.split_whitespace();
+        let first = words.next().unwrap_or_default();
+        let tool = if first.eq_ignore_ascii_case("Windows") { words.next().unwrap_or_default() } else { first };
+        let exe = std::path::Path::new(&app.target).file_name().unwrap_or_default();
+        !["powershell", "powershell_ise", "pwsh"].iter().any(|n| tool.eq_ignore_ascii_case(n)) && !["powershell.exe", "powershell_ise.exe", "pwsh.exe"].iter().any(|n| exe.eq_ignore_ascii_case(n))
+    })
+}
+
+#[test]
+fn app_grid_keeps_launchers_and_skips_tool_shortcuts() {
+    for (name, target, show) in [
+        ("Excel", "EXCEL.EXE", true),
+        ("ChatGPT", "", true),
+        ("File Explorer", "", true),
+        ("Git Bash", "git-bash.exe", true),
+        ("Install Additional Tools for Node.js", "", false),
+        ("IDLE (Python 3.12 64-bit)", "pythonw.exe", false),
+        ("Resource Monitor", "perfmon.exe", false),
+        ("Services", "services.msc", false),
+        ("Instructions", "manual.pdf", false),
+    ] {
+        assert_eq!(primary(&smooth_platform::apps::App { name: name.into(), target: target.into(), ..Default::default() }), show, "{name}");
     }
 }
+
+#[test]
+fn app_grid_hides_powershell_but_search_can_launch_it() {
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+    let mut st = State::new(Default::default(), look);
+    st.cfg.search.all_apps = true;
+    for (name, target) in [
+        ("Windows PowerShell", ""),
+        ("Windows PowerShell (x86)", ""),
+        ("Windows PowerShell ISE", ""),
+        ("Windows PowerShell ISE 5.1 (x86)", ""),
+        ("PowerShell 7 (x64)", ""),
+        ("pwsh", ""),
+        ("Shell", r"C:\Tools\PWSH.EXE"),
+        ("Editor", "powershell_ise.exe"),
+        ("Console", "powershell.exe"),
+        ("Windows Terminal", "wt.exe"),
+    ] {
+        st.apps.push(smooth_platform::apps::App { id: name.into(), name: name.into(), target: target.into(), ..Default::default() });
+    }
+    assert_eq!(listed(&st).map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Windows Terminal"]);
+    for q in ["powershell", "pwsh"] {
+        let hits = crate::search::results(&st, q);
+        for app in st.apps.iter().filter(|a| a.name.to_lowercase().contains(q)) {
+            assert!(hits.iter().any(|h| matches!(&h.act, Act::Launch(id) if id == &app.id)), "{}", app.name);
+        }
+    }
+}
+
 fn searching(st: &State) -> bool {
     !st.draft(Field::Search).trim().is_empty()
 }
@@ -39,7 +140,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let pins = pinned(st).len().div_ceil(COLS).clamp(1, 3) as f32;
     let recent = if st.cfg.search.recent { st.recent.len().min(6).div_ceil(2) as f32 } else { 0.0 };
     // Pins, recent files and the beginning of all apps, so that it is clear there is more below.
-    let apps = if listed(st).is_empty() { 0.0 } else { 34.0 + 2.4 * TILE };
+    let apps = if listed(st).next().is_none() { 0.0 } else { 34.0 + 2.4 * TILE };
     let list = 30.0 + pins * TILE + if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 } + apps;
     (640.0, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
 }
@@ -55,10 +156,11 @@ pub fn draw(ui: &mut Ui) {
     }
     let mut foot = a.cut_bottom(40.0);
     a.cut_bottom(10.0);
+    let apps = listed(st).count();
     let list = 30.0
         + pinned(st).len().div_ceil(COLS).max(1) as f32 * TILE
         + if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 }
-        + if listed(st).is_empty() { 0.0 } else { 34.0 + listed(st).len().div_ceil(COLS) as f32 * TILE };
+        + if apps == 0 { 0.0 } else { 34.0 + apps.div_ceil(COLS) as f32 * TILE };
     ui.out.body = Some((a, list));
 
     let name = if st.user.is_empty() { &st.cfg.general.name } else { &st.user };
@@ -143,10 +245,11 @@ pub fn body(ui: &mut Ui) {
         }
     }
     // The list takes a moment after the start.
-    if !listed(st).is_empty() {
+    let apps: Vec<_> = listed(st).collect();
+    if !apps.is_empty() {
         ui.text(tr("All apps"), a.cut_top(34.0).inset(6.0, 0.0), 13.0, 600, c.dim);
     }
-    for row in listed(st).chunks(COLS) {
+    for row in apps.chunks(COLS) {
         for (app, r) in row.iter().zip(a.cut_top(TILE).columns(COLS, 0.0)) {
             tile(ui, r, &app.id, &app.name);
         }

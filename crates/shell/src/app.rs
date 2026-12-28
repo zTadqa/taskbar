@@ -275,6 +275,8 @@ pub struct App {
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
     pub switch_all: Vec<isize>,
+    /// Earliest presentation of a single Alt+Tab. A second key clears it.
+    pub switch_reveal: Option<Instant>,
     pub recent: Vec<isize>,
     /// What Windows was told last about its banners.
     banners: Option<bool>,
@@ -414,6 +416,7 @@ impl App {
             tray_click: None,
             starting: vec![],
             switch_all: vec![],
+            switch_reveal: None,
             recent: vec![],
             banners: None,
             pasting: None,
@@ -1419,7 +1422,7 @@ impl App {
                 MotionSpeed::Normal => Speed::Normal,
                 MotionSpeed::Snappy => Speed::Snappy,
             },
-            reduced: !sys.animations && !cfg.look.animate,
+            reduced: !self.st.moves(),
         };
         self.st.pal = Palette::new(dark, accent, cfg.look.tint);
         if !cfg.look.rim {
@@ -2014,6 +2017,7 @@ impl App {
             self.key(keys::Key::Switch(keys::shift_held()));
             // Not before we have the keyboard.
             self.cancel(Tick::Switcher);
+            self.switch_reveal = None;
             keys::SWITCHING.store(true, Relaxed);
         }
         if self.board.is_none() {

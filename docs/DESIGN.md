@@ -106,7 +106,7 @@ To put a moving value somewhere *at once*, start an animation of a millisecond (
 and is wrong now and then: the compositor skips a value it believes to be there already, and does not know where an animation has left it.
 For the same reason a spring from a value to the same value is not started at all.
 
-If Windows is set to show no animations, values jump and only short fades remain.
+Only an explicit `look.animate = false` in Smooth reduces motion. Windows effects are independent.
 
 ## Painting
 
@@ -226,6 +226,8 @@ without Alt, and is left alone.
 Alt+Tab stays on the current desktop. Activation history supplies the order, with front-to-back order for windows
 Smooth has yet to see in use. The first two share a taller row. The number of rows below depends on the room left
 after the names and the filter have taken their share (`core/tiles.rs`). Only Alt+Tab listens for the release of Alt.
+A single Tab prepares a detached sheet at 60 ms and presents it with pictures at 90 ms if Alt is still down.
+Repeating Tab skips the remaining wait. Releasing Alt or cancelling discards a pending sheet.
 
 Win+Tab opens on the screen with the pointer. The desktop draws back into a sheet of blurred wallpaper. With up
 to five windows the previous one gets the large place in the middle. More windows and search results go in rows.
@@ -234,7 +236,7 @@ The rest of the desktops fold out beside the sheet. Each hinge starts where the 
 The sheet, its neighbours and the plus button all fit beside the bar, even when the bar is hidden.
 
 Clicking a neighbour, Ctrl+Left or Right and Page Up or Down turn the page. The windows rise in order over
-200 ms, starting 18 ms apart. Typing matches the start of each word across desktops. A fold shows the number
+165 ms, starting 8 ms apart. Typing matches the start of each word across desktops. A fold shows the number
 of matches or goes dim. If the open sheet has none, Enter takes you to the first desktop that does.
 
 A worker reads Explorer's desktop IDs and ignores names and pictures left behind by deleted desktops. A sharp and
@@ -243,9 +245,10 @@ changes. They are mapped into memory while Win+Tab is open. Only Win+Tab asks fo
 has hidden on other desktops. `IVirtualDesktopManager::GetWindowDesktopId` tells us where each belongs.
 The ordinary window list, the bar and Alt+Tab never see them.
 
-Browsing leaves Windows where it was. Enter brings the chosen window forward. The button and Ctrl+Enter use
+Browsing leaves Windows where it was. Enter brings the chosen window forward. Clicking the open wallpaper or pressing Ctrl+Enter uses
 Ctrl+Win+Left or Right, one step at a time. The plus button uses Ctrl+Win+D. Our hook passes those keys on.
-For a change of desktop Smooth keeps the view up until Explorer confirms the new ID. If the change fails,
+For a change of desktop Smooth starts to unfold the wallpaper while Explorer confirms the new ID.
+The live windows stay in place until then. If Windows refuses, the wallpaper returns along the same curves. If the change fails,
 the wait ends after 2.2 seconds and the chooser takes the keyboard back. Esc or Win+Tab cancels.
 
 Both switchers take the colour of a tile from the app icon. The chosen window grows into the gap. Its close
