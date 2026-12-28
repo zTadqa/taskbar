@@ -160,7 +160,7 @@ pub struct Overlay {
     thumbs: Thumbs,
     stack: Option<Stack>,
     rack: Option<crate::rack::Rack>,
-    ready: Option<crate::rack::Rack>,
+    pub ready: Option<crate::rack::Rack>,
     pub landing: Option<DesktopLanding>,
     pending_thumbs: Option<(Instant, Vec<(isize, Rect)>)>,
     strip: Option<Strip>,
@@ -242,12 +242,13 @@ impl Overlay {
         let k = self.scale;
         let wide = views::fold::held_width(self.gfx.shared.measure(&w.title, 14.5, 600, None).0.ceil() + 2.0);
         let c = &self.gfx.compositor;
-        let (visual, card) = (c.CreateContainerVisual()?, self.gfx.layer()?);
+        let gfx = self.gfx.big();
+        let (visual, card) = (c.CreateContainerVisual()?, gfx.layer()?);
         card.paint(wide, views::fold::HELD, k, |p| views::fold::held(&crate::ui::Ui::new(p, st, self.ctx), w))?;
         crate::rack::shadow(&card.visual, k, 18.0, 8.0, smooth_core::color::rgb(0x020618).alpha(0.5))?;
         card.visual.SetCenterPoint(windows_numerics::Vector3 { X: GRIP.0 * k, Y: GRIP.1 * k, Z: 0.0 })?;
         visual.Children()?.InsertAtTop(&card.visual)?;
-        let (root, bin, place) = (c.CreateContainerVisual()?, self.gfx.layer()?, views::fold::bin(st, self.ctx));
+        let (root, bin, place) = (c.CreateContainerVisual()?, gfx.layer()?, views::fold::bin(st, self.ctx));
         bin.paint(place.w, place.h, k, |p| views::fold::draw_bin(p, st, false))?;
         crate::rack::shadow(&bin.visual, k, 18.0, 8.0, smooth_core::color::rgb(0x020618).alpha(0.4))?;
         bin.visual.SetCenterPoint(windows_numerics::Vector3 { X: place.w * k / 2.0, Y: place.h * k / 2.0, Z: 0.0 })?;
@@ -420,7 +421,7 @@ impl Overlay {
             None => Backdrop::Live,
         };
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
-        self.prepare_fold(st, motion);
+        self.ready = None;
         if let Some(h) = self.handle.take() {
             self.bars.Children()?.Remove(&h.glass.root)?;
         }
@@ -448,13 +449,14 @@ impl Overlay {
         Ok(())
     }
 
-    pub fn rough(&self) -> bool {
-        self.rack.as_ref().or(self.ready.as_ref()).is_some_and(|r| r.rough)
+    pub fn rehearse(&self, st: &State, what: &What) {
+        let (w, h) = views::size(st, &self.gfx.shared, self.ctx, what);
+        self.gfx.rehearse(w, h, self.scale, |p| drop(crate::render::view(p, st, self.ctx, what, p.area())));
     }
     pub fn prepare_fold(&mut self, st: &State, motion: Motion) {
         self.ready = None;
         if self.rack.is_none() && st.cfg.general.win_tab {
-            let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+            let cx = Cx { gfx: &self.gfx.big(), st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
             self.ready = crate::rack::Rack::prepare(&cx).ok();
             if let Some(rack) = &mut self.ready {
                 let size = (self.m.w as f32, self.m.h as f32);
@@ -620,6 +622,7 @@ impl Overlay {
         let entering = win_tab && self.rack.as_ref().is_none_or(|r| r.closing.is_some());
         let turning = win_tab && self.rack.as_ref().is_some_and(|r| r.layout.open != st.desktops.shown);
         if win_tab {
+            let cx = Cx { gfx: &self.gfx.big(), ..cx };
             if self.rack.is_none() {
                 let rack = match self.ready.take() {
                     Some(r) => r,
@@ -1100,7 +1103,8 @@ impl Overlay {
             Slot::Bar(i) => self.bar.iter_mut().find(|b| b.0 == i).map(|b| &mut b.1),
             Slot::Toast(n) => self.cards.iter_mut().find(|c| c.0 == n).map(|c| &mut c.1),
         }?;
-        Some(f(&cx, surface))
+        let gfx = cx.device(&surface.what);
+        Some(f(&Cx { gfx: &gfx, ..cx }, surface))
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
@@ -1256,7 +1260,7 @@ impl Overlay {
             }
             let (w, h) = ((size.0 * k).round(), (size.1 * k).round());
             // By its lower part, so that the place it goes to can be seen.
-            let v = Held::new(&self.gfx, b, (w, h), ((w / 2.0).round(), (h * 0.86).round()), k, motion.follow())?;
+            let v = Held::new(&self.gfx.big(), b, (w, h), ((w / 2.0).round(), (h * 0.86).round()), k, motion.follow())?;
             self.panels.Children()?.InsertAtTop(&v.root)?;
             self.held = Some(v);
             // Over windows that stay on top as well.
@@ -1451,11 +1455,7 @@ impl Overlay {
         }
     }
     pub fn trim(&mut self) {
-        // Discard the last titles and tile surfaces. Keep the reduced wallpaper
-        // surfaces ready so the next opening after an idle minute is just as fast.
-        if let Some(r) = &mut self.ready {
-            r.controls = None;
-        }
+        self.ready = None;
         if let Some(win) = self.spare_veil.take() {
             win::destroy(win);
         }

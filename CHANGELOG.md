@@ -3,6 +3,13 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.8.2
+
+- Smooth takes far less memory while it rests. A minute and a half after Start, Win+Tab and Quick settings were open it holds 17 MB,
+  where 0.8.1 held 56. That is one computer, and it counts what the Task Manager leaves out.
+- A second `smooth.exe` shows up for a moment while Smooth brings in icons, your apps, files or notifications. It ends by itself ten seconds after.
+- The pictures of your desktops for Win+Tab are kept in files next to your settings instead of in memory, some 8 MB for each wallpaper.
+
 ## 0.8.1
 
 - Win+Tab: drag a window onto another desktop to send it there. The icons on a folded desktop can be dragged too, to the open desktop

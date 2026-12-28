@@ -1,8 +1,11 @@
 //! A small vocabulary for drawing interface: rounded boxes, text, icons, rings, charts.
 //! All coordinates are device-independent pixels.
 use crate::gfx::Gfx;
+use crate::pack;
 use smooth_shapes::color::Color;
+use smooth_shapes::filter::{self, Side};
 use smooth_shapes::{rect, Rect};
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -46,7 +49,7 @@ pub struct Shared {
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
     ink: RefCell<HashMap<char, (f32, f32)>>,
-    emoji: RefCell<Vec<(Emoji, ID2D1Bitmap1, u32)>>,
+    emoji: RefCell<Vec<(Emoji, Rc<Bitmap>)>>,
 }
 
 type Emoji = (&'static str, TextStyle, f32, Rect);
@@ -79,10 +82,11 @@ impl Shared {
         *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
-        self.clear_emoji();
-    }
-    pub(crate) fn clear_emoji(&self) {
         self.emoji.borrow_mut().clear();
+    }
+    /// Every size of type keeps 16 KB for its three dots. The bar needs a few, the panels dozens.
+    pub(crate) fn trim(&self) {
+        self.formats.take();
     }
     pub fn has_family(&self, name: &str) -> bool {
         unsafe {
@@ -187,29 +191,56 @@ impl Shared {
     }
 }
 
+/// What was made of a picture to paint it: its copy on a graphics device, with the generation of that, and the sizes it was
+/// asked for. It goes when the device rests.
+#[derive(Default)]
+pub(crate) struct Made {
+    gpu: Option<(u64, ID2D1Bitmap1)>,
+    sizes: Vec<((Side, Side), Rc<Bitmap>)>,
+}
+
 /// An image in main memory; uploaded once per device.
 pub struct Bitmap {
     pub w: u32,
     pub h: u32,
-    /// Premultiplied BGRA.
-    pub bgra: Vec<u8>,
+    px: Px,
     accent: OnceCell<Option<Color>>,
-    gpu: RefCell<Option<(u64, ID2D1Bitmap1)>>,
+    made: Rc<RefCell<Made>>,
+}
+/// Premultiplied BGRA.
+enum Px {
+    Plain(Vec<u8>),
+    Packed(Box<[u8]>),
 }
 
 impl Bitmap {
     pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Rc<Bitmap> {
         assert_eq!(bgra.len(), (w * h * 4) as usize);
-        Rc::new(Bitmap { w, h, bgra, accent: OnceCell::new(), gpu: RefCell::new(None) })
+        Self::of(w, h, Px::Plain(bgra))
+    }
+    /// One that stays for long and is rarely painted: a third of the memory, for some 15 millionths of a second each time
+    /// its pixels are needed.
+    pub fn kept(w: u32, h: u32, bgra: Vec<u8>) -> Rc<Bitmap> {
+        // shortcut: large ones stay as they are, packing them takes milliseconds; do it on another thread once many stay.
+        match (w * h <= 128 * 128).then(|| pack::pack(&bgra)).flatten() {
+            Some(b) => Self::of(w, h, Px::Packed(b)),
+            None => Self::new(w, h, bgra),
+        }
+    }
+    fn of(w: u32, h: u32, px: Px) -> Rc<Bitmap> {
+        Rc::new(Bitmap { w, h, px, accent: OnceCell::new(), made: Rc::default() })
+    }
+    fn bgra(&self) -> Cow<'_, [u8]> {
+        match &self.px {
+            Px::Plain(b) => b.into(),
+            Px::Packed(b) => pack::unpack(b, (self.w * self.h * 4) as usize).into(),
+        }
     }
     pub fn accent(&self) -> Option<Color> {
         *self.accent.get_or_init(|| {
-            let rgba: Vec<_> = self.bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+            let rgba: Vec<_> = self.bgra().as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
             smooth_shapes::color::accent(&rgba)
         })
-    }
-    pub fn discard_upload(&self) {
-        self.gpu.borrow_mut().take();
     }
 }
 
@@ -415,19 +446,21 @@ impl<'a> Painter<'a> {
         let at = rect(0., 0., a.w, a.h);
         let key = (s, t, k, at);
         let mut cache = self.gfx.shared.emoji.borrow_mut();
-        let bitmap = if let Some((_, b, _)) = cache.iter().find(|e| e.0 == key) {
+        let picture = if let Some((_, b)) = cache.iter().find(|e| e.0 == key) {
             b
         } else {
-            let Ok((_, b)) = self.gfx.bitmap(w as u32, h as u32, k, |p| p.text(s, at, t)) else { return self.text(s, a, t) };
-            let mut used = pixels + cache.iter().map(|e| e.2).sum::<u32>();
+            let Ok(b) = self.gfx.offscreen(w as u32, h as u32, k, |p| p.text(s, at, t)) else { return self.text(s, a, t) };
+            let mut used = pixels + cache.iter().map(|e| e.1.w * e.1.h).sum::<u32>();
             while cache.len() >= 32 || used > LIMIT {
-                used -= cache.remove(0).2;
+                let b = cache.remove(0).1;
+                used -= b.w * b.h;
             }
-            cache.push((key, b, pixels));
+            cache.push((key, Bitmap::new(w as u32, h as u32, b)));
             &cache.last().unwrap().1
         };
+        let Some(bitmap) = self.upload(picture) else { return };
         let to = self.snap(rect(a.x, a.y, w / k, h / k));
-        unsafe { self.dc.DrawBitmap(bitmap, Some(&r(to)), 1., D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
+        unsafe { self.dc.DrawBitmap(&bitmap, Some(&r(to)), 1., D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
     }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
         self.gfx.shared.measure(s, size, weight, None).0
@@ -451,16 +484,14 @@ impl<'a> Painter<'a> {
         }
     }
     fn upload(&self, b: &Bitmap) -> Option<ID2D1Bitmap1> {
-        let gen = self.gfx.generation();
-        if let Some((g, x)) = b.gpu.borrow().as_ref() {
-            if *g == gen {
-                return Some(x.clone());
-            }
+        let gen = self.gfx.device_id();
+        if let Some((_, x)) = b.made.borrow().gpu.as_ref().filter(|x| x.0 == gen) {
+            return Some(x.clone());
         }
         let made = unsafe {
             self.dc.CreateBitmap(
                 D2D_SIZE_U { width: b.w, height: b.h },
-                Some(b.bgra.as_ptr() as _),
+                Some(b.bgra().as_ptr() as _),
                 b.w * 4,
                 &D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -471,26 +502,104 @@ impl<'a> Painter<'a> {
             )
         }
         .ok()?;
-        *b.gpu.borrow_mut() = Some((gen, made.clone()));
+        b.made.borrow_mut().gpu = Some((gen, made.clone()));
+        self.gfx.lend(&b.made);
         Some(made)
+    }
+    /// `b` in other pixels. The last few are kept, because the same places ask again and again.
+    fn sized(&self, b: &Bitmap, x: Side, y: Side) -> Rc<Bitmap> {
+        let mut made = b.made.borrow_mut();
+        if let Some((_, b)) = made.sizes.iter().find(|s| s.0 == (x, y)) {
+            return b.clone();
+        }
+        let new = Bitmap::new(x.n, y.n, filter::resize(&b.bgra(), (b.w, b.h), x, y));
+        if made.sizes.len() == 4 {
+            made.sizes.remove(0);
+        }
+        made.sizes.push(((x, y), new.clone()));
+        self.gfx.lend(&b.made);
+        new
+    }
+    /// Whether `b` is brought to its size here. The large ones are left to the device that paints with every core.
+    fn small(&self, b: &Bitmap) -> bool {
+        self.gfx.alone() || b.w * b.h <= 128 * 128
+    }
+    /// `b` made `k` times as large and put at `to`, in the very pixels of the surface, as far as `a` shows it. With it comes
+    /// where its first pixel goes.
+    fn fitted(&self, b: &Bitmap, k: f32, to: Rect, a: Rect) -> Option<(Rc<Bitmap>, Rect)> {
+        let s = self.scale;
+        let side = |from: f32, end: f32, o: f32, start: f32| {
+            let first = (from * s + o).floor();
+            let n = ((end * s + o).ceil() - first).max(0.0) as u32;
+            let at = (first - o) / s;
+            (at, Side { n, k: k * s, at: (at - start) / k })
+        };
+        let (left, x) = side(a.x.max(self.seen.x), a.right().min(self.seen.right()), self.base.M31, to.x);
+        let (top, y) = side(a.y.max(self.seen.y), a.bottom().min(self.seen.bottom()), self.base.M32, to.y);
+        (x.n > 0 && y.n > 0).then(|| {
+            let b = self.sized(b, x, y);
+            let at = rect(left, top, b.w as f32 / s, b.h as f32 / s);
+            (b, at)
+        })
     }
     /// The image covering `a` (cropped, never stretched), with rounded corners.
     pub fn image(&self, b: &Bitmap, a: Rect, radius: f32, opacity: f32) {
         if !self.sees(a) {
             return;
         }
-        let Some(img) = self.upload(b) else { return };
         let k = (a.w / b.w as f32).max(a.h / b.h as f32);
         let (w, h) = (b.w as f32 * k, b.h as f32 * k);
-        // At 1:1 a half-pixel margin turns alternating lines into solid grey. Keep the clip where it is.
         let to = a.center(w, h);
-        let to = if (k * self.scale - 1.0).abs() < 1e-6 { self.snap(to) } else { to };
+        // At 1:1 a half-pixel margin turns alternating lines into solid grey. Keep the clip where it is.
+        let same = (k * self.scale - 1.0).abs() < 1e-6;
+        let (made, k, to) = if same {
+            (None, k, self.snap(to))
+        } else if self.small(b) {
+            let Some((b, at)) = self.fitted(b, k, to, a) else { return };
+            (Some(b), 1.0 / self.scale, at)
+        } else {
+            (None, k, to)
+        };
+        let exact = same || made.is_some();
+        let Some(img) = self.upload(made.as_deref().unwrap_or(b)) else { return };
         let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: to.x, M32: to.y };
         unsafe {
-            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+            let how = if exact { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: how };
             let bp = D2D1_BRUSH_PROPERTIES { opacity, transform: m };
             if let Ok(br) = self.dc.CreateBitmapBrush(&img, Some(&props), Some(&bp)) {
                 self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: radius, radiusY: radius }, &br);
+            }
+        }
+    }
+    /// A large picture covering `a`, as far as it shows through the rounded rectangle `through`. Only that much goes to the
+    /// device, and none of it is kept for the next time.
+    /// Out of focus it needs no better filter than the plainest.
+    pub fn image_part(&self, (w, h, bgra): (u32, u32, &[u8]), sharp: bool, a: Rect, through: Rect, radius: f32) {
+        let k = (a.w / w as f32).max(a.h / h as f32);
+        let to = a.center(w as f32 * k, h as f32 * k);
+        // What lies just outside counts as well where it is made larger or smaller.
+        let rim = 4.0 + 4.0 / (k * self.scale);
+        let cut = |from: f32, end: f32, o: f32, all: u32| (((from - o) / k - rim).max(0.0) as u32, (((end - o) / k + rim).max(0.0).ceil() as u32).min(all));
+        let (x, right) = cut(self.seen.x.max(through.x), self.seen.right().min(through.right()), to.x, w);
+        let (y, bottom) = cut(self.seen.y.max(through.y), self.seen.bottom().min(through.bottom()), to.y, h);
+        if x >= right || y >= bottom {
+            return;
+        }
+        unsafe {
+            let from = bgra[((y * w + x) * 4) as usize..].as_ptr();
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let Ok(img) = self.dc.CreateBitmap(D2D_SIZE_U { width: right - x, height: bottom - y }, Some(from as _), w * 4, &props) else { return };
+            let how = if sharp { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC } else { D2D1_INTERPOLATION_MODE_LINEAR };
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: how };
+            let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: to.x + x as f32 * k, M32: to.y + y as f32 * k };
+            if let Ok(br) = self.dc.CreateBitmapBrush(&img, Some(&props), Some(&D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: m })) {
+                self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(through), radiusX: radius, radiusY: radius }, &br);
             }
         }
     }
@@ -499,10 +608,18 @@ impl<'a> Painter<'a> {
         if !self.sees(a) {
             return;
         }
-        let Some(img) = self.upload(b) else { return };
         let k = (a.w / b.w as f32).min(a.h / b.h as f32);
-        let to = r(self.snap(a.center(b.w as f32 * k, b.h as f32 * k)));
-        unsafe { self.dc.DrawBitmap(&img, Some(&to), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
+        let to = self.snap(a.center(b.w as f32 * k, b.h as f32 * k));
+        let side = |len: f32, old: u32| {
+            let n = (len * self.scale).round();
+            Side { n: n as u32, k: n / old as f32, at: 0.0 }
+        };
+        let (x, y) = (side(to.w, b.w), side(to.h, b.h));
+        let same = (x.n, y.n) == (b.w, b.h);
+        let made = (!same && self.small(b)).then(|| self.sized(b, x, y));
+        let how = if same || made.is_some() { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+        let Some(img) = self.upload(made.as_deref().unwrap_or(b)) else { return };
+        unsafe { self.dc.DrawBitmap(&img, Some(&r(to)), opacity, how, None, None) }
     }
     /// A still of a painted visual, with the same perspective as the compositor.
     pub fn projected(&self, b: &Bitmap, area: Rect, matrix: windows_numerics::Matrix4x4) {
@@ -527,21 +644,14 @@ impl<'a> Painter<'a> {
     }
     /// The whole image inside `a`, out of focus. `solid`: its edges stay full instead of fading out.
     pub fn image_soft(&self, b: &Bitmap, a: Rect, sigma: f32, solid: bool) {
-        let Some(img) = self.upload(b) else { return };
         let k = (a.w / b.w as f32).min(a.h / b.h as f32);
         let to = a.center(b.w as f32 * k, b.h as f32 * k);
-        unsafe {
-            let Ok(soft) = self.dc.CreateEffect(&CLSID_D2D1GaussianBlur) else { return };
-            soft.SetInput(0, &img, true);
-            let set = |at: i32, kind, v: [u8; 4]| soft.SetValue(at as u32, kind, &v);
-            let _ = set(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0, D2D1_PROPERTY_TYPE_FLOAT, (sigma / k).to_ne_bytes());
-            let border = if solid { D2D1_BORDER_MODE_HARD } else { D2D1_BORDER_MODE_SOFT };
-            let _ = set(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0, D2D1_PROPERTY_TYPE_ENUM, border.0.to_ne_bytes());
-            if let Ok(out) = soft.GetOutput() {
-                self.dc.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: to.x, M32: to.y } * self.base));
-                self.dc.DrawImage(&out, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                self.dc.SetTransform(&self.base);
-            }
+        let Some((b, at)) = self.fitted(b, k, to, to) else { return };
+        let (px, more) = filter::blur(&b.bgra(), (b.w, b.h), sigma * self.scale, solid);
+        let b = Bitmap::new(b.w + 2 * more, b.h + 2 * more, px);
+        let rim = more as f32 / self.scale;
+        if let Some(img) = self.upload(&b) {
+            unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(at.x - rim, at.y - rim, b.w as f32 / self.scale, b.h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
         }
     }
     /// Draw only inside a rounded rectangle.
@@ -619,8 +729,7 @@ impl<'a> Painter<'a> {
     }
     /// Black pixels of a rounded, blurred box: the shadow texture.
     pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
-        let b = Bitmap { w, h, bgra: bgra.to_vec(), accent: OnceCell::new(), gpu: RefCell::new(None) };
-        if let Some(img) = self.upload(&b) {
+        if let Some(img) = self.upload(&Bitmap::new(w, h, bgra.to_vec())) {
             unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
         }
     }

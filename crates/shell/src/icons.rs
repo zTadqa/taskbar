@@ -13,17 +13,23 @@ pub const ME: &str = "me:";
 
 /// Pictures to look at closely: only a few of them are kept.
 pub const BIG: &str = "big:";
+/// The longer side of a picture that is looked at closely.
+pub const LONG_SIDE: u32 = 720;
 
 /// Slow; runs on a worker thread.
 pub fn load(key: &str) -> Option<Pixels> {
+    load_at(key, SIZE.load(Relaxed))
+}
+
+pub fn load_at(key: &str, size: i32) -> Option<Pixels> {
     if let Some(id) = key.strip_prefix("preview:app:") {
-        return app(id, SIZE.load(Relaxed) * 2);
+        return app(id, size * 2);
     }
     if let Some(p) = key.strip_prefix("preview:") {
         return apps::preview(p, 256);
     }
     if let Some(p) = key.strip_prefix(BIG) {
-        return image::load(p, crate::jobs::BIG).ok().or_else(|| apps::preview(p, 256));
+        return image::load(p, LONG_SIDE).ok().or_else(|| apps::preview(p, 256));
     }
     if let Some(p) = key.strip_prefix("wall:") {
         return image::load(p, 280).ok();
@@ -39,7 +45,7 @@ pub fn load(key: &str) -> Option<Pixels> {
     if key.starts_with("tray:") || key.is_empty() {
         return None;
     }
-    app(key, SIZE.load(Relaxed))
+    app(key, size)
 }
 
 fn app(key: &str, size: i32) -> Option<Pixels> {

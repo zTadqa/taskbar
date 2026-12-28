@@ -1,6 +1,6 @@
 //! The open sheet owns the keyboard and the live pictures. Its neighbours are just paint.
-use crate::{desktops::Art, layout::stage, state::*, ui::*};
-use smooth_compose::{Align, Bitmap, Painter};
+use crate::{helper::Look, layout::stage, state::*, ui::*};
+use smooth_compose::{Align, Painter};
 use smooth_core::{
     color::{rgb, Color},
     fold::{self, Fold, Leaf},
@@ -8,7 +8,6 @@ use smooth_core::{
     rect, Rect,
 };
 use smooth_platform::wins::Win;
-use std::rc::Rc;
 
 pub fn layout(st: &State, ctx: Ctx, full: bool) -> Fold {
     let d = &st.desktops;
@@ -110,9 +109,7 @@ pub fn controls(ui: &mut Ui) {
 fn frosted(ui: &Ui, f: &Fold, r: Rect) {
     let st = ui.st;
     let q = r.h / 2.;
-    if let Some(b) = st.desktops.image(f.open).map(|a| &a.soft).or(st.wallpaper.as_ref()) {
-        ui.p.rounded(r, q, || ui.p.image(b, f.stage.offset(-f.sheet.x, -f.sheet.y), 0., 1.));
-    }
+    picture(ui.p, st, f.open, Look::Soft, f.stage.offset(-f.sheet.x, -f.sheet.y), r, q);
     ui.p.fill(r, q, if ui.c.dark { rgb(0x0a1024).alpha(0.34) } else { Color::WHITE.alpha(0.55) });
     ui.p.fill(r, q, Color::WHITE.alpha(0.08));
     edge(ui.p, r, q, ui.c.dark);
@@ -125,25 +122,34 @@ fn button(ui: &mut Ui, f: &Fold, area: Rect, label: &str, action: Act) {
     ui.spot(r, label, r.h / 2., action);
 }
 
-pub fn wall(p: &Painter, st: &State, f: &Fold, face: Rect, art: fn(&Art) -> &Rc<Bitmap>, index: usize, radius: f32) {
-    let a = p.area();
-    let image = st.desktops.image(index).map(art).or(st.wallpaper.as_ref());
-    if let Some(b) = image {
-        p.rounded(a, radius, || p.image(b, f.stage.offset(-face.x, -face.y), 0., 1.));
+/// The wallpaper of a desktop at `to`, as far as `a` shows it. `false` if there is none yet.
+fn picture(p: &Painter, st: &State, index: usize, look: Look, to: Rect, a: Rect, radius: f32) -> bool {
+    if let Some(art) = st.desktops.image(index) {
+        p.image_part(art.picture(look), matches!(look, Look::Sharp), to, a, radius);
+    } else if let Some(b) = &st.wallpaper {
+        p.rounded(a, radius, || p.image(b, to, 0., 1.));
     } else {
+        return false;
+    }
+    true
+}
+
+pub fn wall(p: &Painter, st: &State, f: &Fold, face: Rect, look: Look, index: usize, radius: f32) {
+    let a = p.area();
+    if !picture(p, st, index, look, f.stage.offset(-face.x, -face.y), a, radius) {
         p.fill(a, radius, if st.pal.dark { rgb(0x293967) } else { rgb(0x9ebdec) });
     }
 }
 
 pub fn background(p: &Painter, st: &State, f: &Fold) {
     let whole = Fold { stage: p.area(), ..f.clone() };
-    wall(p, st, &whole, whole.stage, |a| &a.soft, f.open, 0.);
+    wall(p, st, &whole, whole.stage, Look::Soft, f.open, 0.);
     p.fill(p.area(), 0., if st.pal.dark { rgb(0x060a19).alpha(0.66) } else { rgb(0xe3edfa).alpha(0.65) });
 }
 
 pub fn sheet(p: &Painter, st: &State, f: &Fold) {
     let a = p.area();
-    wall(p, st, f, f.sheet, Art::clear, f.open, 24.);
+    wall(p, st, f, f.sheet, Look::Clear, f.open, 24.);
     // The picture shows; only the lines of text above and below get a calmer ground.
     let (shade, mid, end) = if st.pal.dark { (rgb(0x0a1024), 0.20, 0.52) } else { (rgb(0xf3f7ff), 0.26, 0.66) };
     p.fill_gradient(a, 24., &[(0., shade.alpha(end)), (0.24, shade.alpha(mid)), (0.76, shade.alpha(mid)), (1., shade.alpha(end))], false);
@@ -164,7 +170,7 @@ pub fn plus(p: &Painter, st: &State) {
 pub fn leaf(p: &Painter, st: &State, f: &Fold, l: Leaf) {
     let a = p.area();
     let dark = st.pal.dark;
-    wall(p, st, f, l.face, Art::sharp, l.index, 16.);
+    wall(p, st, f, l.face, Look::Sharp, l.index, 16.);
     let shade = if dark { rgb(0x02061a) } else { Color::WHITE };
     let k = if st.desktops.hover == Some(l.index) { 0.55 } else { 1. };
     let (top, bottom) = if dark { (0.60, 0.5) } else { (0.82, 0.55) };

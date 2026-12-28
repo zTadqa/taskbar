@@ -1,24 +1,25 @@
 //! Desktop snapshots never enter the task list. At rest the reader sleeps on its channel.
 use crate::{
-    app::{App, Tick},
+    app::App,
+    helper::{self, Answer, Art, Job},
     input::Grab,
     jobs::{Link, Msg},
     overlay::Over,
     state::*,
     views::{self, topic},
 };
-use smooth_compose::Bitmap;
 use smooth_core::{edit::TextBox, fold, i18n::tr};
 use smooth_platform::{
     desktops::{self, Desktop},
-    image::Pixels,
     util,
-    wallpaper::{self, Picture},
+    wallpaper::Picture,
     wins::{self, Lister, Win},
 };
 use std::{
+    cell::OnceCell,
     collections::HashMap,
-    rc::Rc,
+    hash::{DefaultHasher, Hash, Hasher},
+    os::windows::fs::MetadataExt,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{channel, Sender},
@@ -37,77 +38,51 @@ pub enum Landing {
 pub struct Snapshot {
     list: Vec<Desktop>,
     at: usize,
-    art: Vec<usize>,
-    fresh: Vec<(usize, Pixels, Pixels, Pixels)>,
+    art: Vec<u64>,
+    /// A file with pictures was missing until now.
+    made: bool,
 }
 
-/// A point of the main screen, and whether the large pictures are wanted again.
+/// A point of the main screen, and whether another picture may be there now.
 pub fn worker(link: &Link) -> Sender<(i32, i32, bool)> {
     let link = link.clone();
     let (tx, rx) = channel();
     util::thread("virtual desktops", move || {
         let lister = Lister::default();
-        let mut cache = HashMap::new();
-        let mut serial = 0;
+        let mut common = None;
         while let Ok(point) = rx.recv() {
-            let (x, y, again) = rx.try_iter().fold(point, |a: (i32, i32, bool), b| (b.0, b.1, a.2 || b.2));
+            let (x, y, changed) = rx.try_iter().fold(point, |a: (i32, i32, bool), b| (b.0, b.1, a.2 || b.2));
             let (list, at) = desktops::list(&lister);
-            let fallback = wallpaper::current(x, y);
-            let mut fresh: Vec<(usize, Pixels, Pixels, Pixels)> = vec![];
-            let art: Vec<_> = list
+            common = common.filter(|c: &((i32, i32), Picture)| !changed && c.0 == (x, y)).or_else(|| match helper::get(Job::Current(x, y))? {
+                Answer::Current(p) => Some(((x, y), p)),
+                _ => None,
+            });
+            let written = |path: &str| std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.last_write_time());
+            let mut made = false;
+            let art = list
                 .iter()
                 .map(|d| {
-                    let picture = if d.wallpaper.is_empty() || !std::path::Path::new(&d.wallpaper).is_file() { fallback.clone() } else { Picture::File(d.wallpaper.clone()) };
-                    let modified = match &picture {
-                        Picture::File(file) => std::fs::metadata(file).and_then(|m| m.modified()).ok(),
-                        _ => None,
+                    let picture = match &common {
+                        Some((_, p)) if written(&d.wallpaper).is_none() => p.clone(),
+                        _ => Picture::File(d.wallpaper.clone()),
                     };
-                    let key = (picture, modified);
-                    let old = cache.get(&key).copied();
-                    if let Some(id) = old.filter(|id| !again || fresh.iter().any(|(n, ..)| n == id)) {
-                        return id;
+                    let mut id = DefaultHasher::new();
+                    picture.hash(&mut id);
+                    if let Picture::File(path) = &picture {
+                        written(path).hash(&mut id);
                     }
-                    let id = old.unwrap_or_else(|| {
-                        serial += 1;
-                        serial
-                    });
-                    // Keep the original aspect ratio. Each screen crops this once to its own shape.
-                    let sharp = match &key.0 {
-                        Picture::Colour(..) => wallpaper::pixels(&key.0, 1, 1),
-                        Picture::File(path) => smooth_platform::image::load(path, 1536).unwrap_or_else(|_| wallpaper::pixels(&Picture::Colour(20, 22, 30), 1, 1)),
-                    };
-                    let k = 480. / sharp.w.max(sharp.h) as f32;
-                    let mut soft = sharp.thumbnail((sharp.w as f32 * k).round() as u32, (sharp.h as f32 * k).round() as u32);
-                    soft.blur(11);
-                    let mut clear = sharp.thumbnail((sharp.w as f32 * k * 2.).round() as u32, (sharp.h as f32 * k * 2.).round() as u32);
-                    clear.blur(3);
-                    fresh.push((id, sharp, clear, soft));
-                    cache.insert(key, id);
+                    let id = id.finish();
+                    if !helper::art_file(id).exists() {
+                        made |= matches!(helper::get(Job::Desktop(picture, id)), Some(Answer::Desktop(true)));
+                    }
                     id
                 })
-                .collect();
-            cache.retain(|_, v| art.contains(v));
-            link.send(Msg::Desktops(Snapshot { list, at, art, fresh }));
+                .collect::<Vec<_>>();
+            helper::tidy(&art);
+            link.send(Msg::Desktops(Snapshot { list, at, art, made }));
         }
     });
     tx
-}
-
-pub struct Art {
-    /// The sharp one, and the one frosted a little that goes behind the pictures of the open desktop. Both are large, so
-    /// they stay only while Win+Tab is in use: what it opens with is painted already.
-    pub large: Option<(Rc<Bitmap>, Rc<Bitmap>)>,
-    /// Only colours and light, behind everything.
-    pub soft: Rc<Bitmap>,
-}
-
-impl Art {
-    pub fn sharp(&self) -> &Rc<Bitmap> {
-        self.large.as_ref().map_or(&self.soft, |l| &l.0)
-    }
-    pub fn clear(&self) -> &Rc<Bitmap> {
-        self.large.as_ref().map_or(&self.soft, |l| &l.1)
-    }
 }
 
 #[derive(Default)]
@@ -116,8 +91,9 @@ pub struct Desktops {
     pub at: usize,
     pub shown: usize,
     pub hover: Option<usize>,
-    pub art: Vec<usize>,
-    pub images: HashMap<usize, Art>,
+    pub art: Vec<u64>,
+    /// Opened when something is painted with them, and only while Win+Tab is in use.
+    pub images: HashMap<u64, OnceCell<Option<Art>>>,
     /// The apps of the windows on the other desktops.
     pub owner: HashMap<isize, String>,
     pub pending: Option<Arc<AtomicBool>>,
@@ -132,12 +108,9 @@ impl Desktops {
     pub fn name(&self, i: usize) -> String {
         self.list.get(i).map(|d| d.name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{} {}", tr("Desktop"), i + 1))
     }
-    /// Without the large pictures.
-    pub fn lean(&self) -> bool {
-        self.images.values().any(|a| a.large.is_none())
-    }
     pub fn image(&self, i: usize) -> Option<&Art> {
-        self.images.get(self.art.get(i)?)
+        let id = self.art.get(i)?;
+        self.images.get(id)?.get_or_init(|| Art::open(*id)).as_ref()
     }
 }
 
@@ -180,35 +153,25 @@ impl State {
 impl App {
     pub fn refresh_desktops(&self) {
         if let Some(s) = self.screen(self.st.monitor) {
-            let _ = self.to.desktops.send((s.m.x + s.m.w / 2, s.m.y + s.m.h / 2, self.st.desktops.lean()));
+            let _ = self.to.desktops.send((s.m.x + s.m.w / 2, s.m.y + s.m.h / 2, false));
         }
     }
 
     pub fn receive_desktops(&mut self, data: Snapshot) {
         let owner = data.list.iter().flat_map(|d| self.st.owners(&d.windows)).collect();
         let d = &mut self.st.desktops;
-        let came = !data.fresh.is_empty();
-        for (id, a, c, b) in data.fresh {
-            d.images.insert(id, Art { large: Some((Bitmap::new(a.w, a.h, a.bgra), Bitmap::new(c.w, c.h, c.bgra))), soft: Bitmap::new(b.w, b.h, b.bgra) });
-        }
-        if came && self.screens.iter().any(|s| s.rough()) {
-            // Something was painted without them.
-            self.dirty |= topic::VIEW;
-        }
-        if came && self.st.switch_mode != SwitchMode::WinTab {
-            self.after(Tick::Trim, 5_000);
-        }
-        let d = &mut self.st.desktops;
         if d.pending.is_some() {
             return;
         }
-        d.images.retain(|id, _| data.art.contains(id));
+        d.images.retain(|id, _| data.art.contains(id) && !data.made);
+        for id in &data.art {
+            d.images.entry(*id).or_default();
+        }
+        if data.made && self.st.switch_mode == SwitchMode::WinTab {
+            // It was painted without them.
+            self.dirty = topic::ALL;
+        }
         if d.list == data.list && d.at == data.at && d.art == data.art {
-            if self.st.switch_mode != SwitchMode::WinTab {
-                for screen in self.screens.iter_mut().filter(|s| s.rough()) {
-                    screen.prepare_fold(&self.st, self.motion);
-                }
-            }
             return;
         }
         let viewing = d.list.get(d.shown).filter(|_| self.st.switch_mode == SwitchMode::WinTab && !d.here()).map(|v| v.id);
@@ -220,11 +183,8 @@ impl App {
         d.hover = None;
         if self.st.switch_mode == SwitchMode::WinTab {
             self.relist();
-        } else {
-            for screen in &mut self.screens {
-                screen.prepare_fold(&self.st, self.motion);
-            }
         }
+        self.screens.iter_mut().for_each(|s| s.ready = None);
     }
 
     /// The windows of the open desktop have changed; the choice stays on the same one.

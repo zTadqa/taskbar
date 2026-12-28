@@ -481,6 +481,11 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
+                let opens = |a: &Act| if let Act::Open(w) | Act::Toggle(w) = a { Some(w.clone()) } else { None };
+                self.next = (button == Button::Right).then_some(&spot.alt).and_then(opens).or_else(|| opens(&spot.act));
+                if self.next.is_some() {
+                    self.after(Tick::Ready, 0);
+                }
                 Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
             }
         };
@@ -1181,6 +1186,12 @@ impl App {
             }
         };
         match k {
+            Key::Ready => {
+                self.get_ready();
+                if self.folds {
+                    self.after(Tick::Fold, 0);
+                }
+            }
             Key::Lock => smooth_platform::util::session::lock(),
             Key::Win => {
                 if self.shown.panel.is_some() && !self.soft && self.panel() != Some(&What::Start) && self.st.switch_mode != SwitchMode::WinTab {
@@ -1236,6 +1247,7 @@ impl App {
                 if self.st.switch_mode == SwitchMode::AltTab {
                     self.reset_switch();
                 }
+                self.folds = true;
                 self.begin_switch(SwitchMode::WinTab);
                 self.choose(1);
                 self.open(What::Switcher, Some(self.here()), None);
@@ -1251,6 +1263,7 @@ impl App {
                     self.after(Tick::Switcher, 90);
                 }
                 self.choose(if back { -1 } else { 1 });
+                self.get_ready();
             }
             Key::SwitchKey(k) if self.st.switch_mode == SwitchMode::AltTab => self.switch_key(VIRTUAL_KEY(k), win::held(VK_SHIFT)),
             Key::SwitchDone if self.st.switch_mode == SwitchMode::AltTab => self.accept_switch(),

@@ -74,6 +74,10 @@ pub enum Tick {
     /// Icons of what is being started hop again.
     Hop,
     Switcher,
+    /// What is pressed gives way first.
+    Ready,
+    /// Prepare Win+Tab: its first key is down.
+    Fold,
     /// Has the slit been held long enough to look at the desktop?
     Peek,
     /// The next step on the way to the desktop, or back.
@@ -99,6 +103,8 @@ pub enum Tick {
     /// Windows has finished writing down the new picture.
     Wallpaper,
     Trim,
+    /// Nothing was painted for a while.
+    Rest,
     /// The second click of a double click on a tray icon did not come.
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
@@ -118,6 +124,8 @@ const GIVE_BACK: u32 = 3;
 const CODE: Duration = Duration::from_secs(45);
 /// So many openings in a row that the screen did not keep up with are no coincidence.
 const LATE: u32 = 3;
+/// How long nothing is painted before the painter goes as well, in milliseconds.
+const REST: u64 = 5000;
 /// How often to look for a new version, in milliseconds.
 const LOOK: u64 = 6 * 60 * 60_000;
 
@@ -242,6 +250,12 @@ pub struct App {
     // The world outside.
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
     pub covered: Vec<isize>,
+    /// Win+Tab is in use here.
+    pub folds: bool,
+    /// How much had been painted when the wait for `Tick::Rest` began.
+    paints: u32,
+    /// What the button that is held down opens.
+    pub next: Option<What>,
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
@@ -308,6 +322,7 @@ fn brightness(p: &os::image::Pixels, edge: Edge) -> f32 {
 
 impl App {
     pub fn new(run: Run) -> Result<App> {
+        crate::helper::start();
         let _ = std::fs::create_dir_all(util::data_dir());
         let fresh = !file("config.toml").exists();
         let cfg = Config::load(&file("config.toml"));
@@ -331,7 +346,7 @@ impl App {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net)),
-            notes: notify::start(link.post(Msg::Notes)),
+            notes: jobs::notes(&link),
             discord: os::discord::watch(link.post(Msg::Call)),
             light: power::brightness(link.post(Msg::Screens)),
             stats: jobs::stats(&link),
@@ -382,6 +397,9 @@ impl App {
             active: false,
             tray_menu: None,
             covered: vec![],
+            folds: false,
+            paints: 0,
+            next: None,
             reached: vec![],
             revealed: None,
             watching: false,
@@ -537,6 +555,10 @@ impl App {
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
             self.refresh(dirty);
+        }
+        if self.gfx.awake() && !self.waiting(Tick::Rest) {
+            self.paints = self.gfx.work.get().0;
+            self.after(Tick::Rest, REST);
         }
         let now = Instant::now();
         let mut next = None::<Instant>;
@@ -817,15 +839,31 @@ impl App {
             Tick::Restyle => self.restyle(),
             Tick::Display => self.rebuild(),
             Tick::Wallpaper => self.wallpaper(),
+            Tick::Ready => self.get_ready(),
+            Tick::Fold => {
+                let here = self.here();
+                if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == here && s.ready.is_none()).filter(|_| self.shown.panel.is_none()) {
+                    s.prepare_fold(&self.st, self.motion);
+                }
+            }
             Tick::Trim => {
                 if self.shown.panel.is_none() {
                     self.thin_out();
-                    self.st.desktops.images.values_mut().for_each(|a| a.large = None);
+                    self.st.desktops.images.values_mut().for_each(|a| _ = a.take());
                     // Only panels use these thumbnails. Release both decoded pixels and uploads.
                     self.st.icons.borrow_mut().retain(|key, _| !key.starts_with("preview:") && !key.starts_with("wall:"));
                     self.screens.iter_mut().for_each(Overlay::trim);
                     self.gfx.trim();
                     util::give_back();
+                }
+            }
+            Tick::Rest => {
+                if self.gfx.work.get().0 == self.paints && self.gfx.rested() {
+                    if self.gfx.rest() {
+                        util::give_back();
+                    } else {
+                        self.after(Tick::Rest, 100);
+                    }
                 }
             }
             Tick::Claim => self.claim(),
@@ -1197,7 +1235,7 @@ impl App {
                 if st.portrait.as_ref() == Some(&k) {
                     self.dirty |= topic::VIEW;
                 }
-                icons.insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
+                icons.insert(k, p.map(|p| Bitmap::kept(p.w, p.h, p.bgra)));
                 drop(icons);
                 self.after(Tick::Icons, 60);
             }
@@ -1405,16 +1443,13 @@ impl App {
             let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
         }
-        if self.st.desktops.lean() {
-            self.refresh_desktops();
-        }
         self.dirty = topic::ALL;
     }
     pub fn wallpaper(&self) {
         let v = if self.wallpaper_glass() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
         let main = self.screens.first().map_or((0, 0), |s| (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2));
         jobs::wallpaper(&self.link, main, v);
-        let _ = self.to.desktops.send((main.0, main.1, self.st.desktops.lean()));
+        let _ = self.to.desktops.send((main.0, main.1, true));
     }
 
     fn monitors(&self) -> Vec<util::Monitor> {
@@ -1855,10 +1890,28 @@ impl App {
         self.screens.iter().find(|s| s.m.id == id)
     }
 
+    /// A key or a button is down, and something will open when it is let go. What that needs after a rest is there by then.
+    pub fn get_ready(&mut self) {
+        // Start is what opens most by a key, and has a little of everything.
+        let what = self.next.take().unwrap_or(What::Start);
+        if let Some(s) = self.screens.first().filter(|_| self.gfx.rested()) {
+            s.rehearse(&self.st, &what);
+            self.later(Tick::Trim, 20_000);
+        }
+        // The bar changes a little with everything that opens.
+        if !self.gfx.awake() {
+            self.dirty |= topic::CLOCK;
+        }
+    }
+
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
         if what != What::Switcher && self.panel() == Some(&What::Switcher) {
             self.reset_switch();
+        }
+        if what != What::Switcher {
+            self.cancel(Tick::Fold);
+            self.screens.iter_mut().for_each(|s| s.ready = None);
         }
         self.clear_tray_menu();
         self.close_menu();

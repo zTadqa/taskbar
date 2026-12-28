@@ -1,4 +1,6 @@
 //! Work done away from the interface: files, network, pictures. Each job sends its result back.
+use crate::helper::{self, Answer, Job};
+use crate::icons::LONG_SIDE;
 use smooth_core::agents::Agent;
 use smooth_core::color::Color;
 use smooth_core::date::{self, Date};
@@ -119,24 +121,18 @@ impl Link {
     }
 }
 
-/// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads.
-pub struct Loader(Sender<String>);
+pub struct Loader(Link);
 impl Loader {
     pub fn new(link: &Link) -> Loader {
-        let (tx, rx) = channel::<String>();
-        let rx = Arc::new(Mutex::new(rx));
-        for _ in 0..4 {
-            let (rx, link) = (rx.clone(), link.clone());
-            thread("pictures", move || loop {
-                let Ok(key) = rx.lock().unwrap().recv() else { return };
-                let p = crate::icons::load(&key);
-                link.send(Msg::Icon(key, p));
-            });
-        }
-        Loader(tx)
+        Loader(link.clone())
     }
     pub fn load(&self, key: String) {
-        let _ = self.0.send(key);
+        let link = self.0.clone();
+        helper::ask(Job::Icon(key.clone(), crate::icons::SIZE.load(SeqCst)), move |a| {
+            if let Answer::Icon(p) = a {
+                link.send(Msg::Icon(key, p));
+            }
+        });
     }
 }
 
@@ -177,8 +173,7 @@ pub fn clips(link: &Link) -> Sender<()> {
     });
     tx
 }
-/// The longer side of a picture that is looked at closely.
-pub const BIG: u32 = 720;
+
 /// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
 /// folder of its own.
 fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
@@ -203,7 +198,7 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
             path
         }
     };
-    let k = (BIG as f32 / p.w.max(p.h) as f32).min(1.0);
+    let k = (LONG_SIDE as f32 / p.w.max(p.h) as f32).min(1.0);
     Some(Copied {
         picture: Some(Picture { w: p.w, h: p.h, bytes: path.metadata().map_or(0, |m| m.len()), shot }),
         small: shot.then(|| p.thumbnail((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
@@ -216,6 +211,13 @@ pub enum Sample {
     Busy(u64),
 }
 
+/// Notifications of other programs, asked for in the helper.
+pub fn notes(link: &Link) -> Sender<os::notify::Cmd> {
+    os::notify::start(link.post(Msg::Notes), |cmd, every_way| match helper::get(Job::Notes(cmd, every_way))? {
+        Answer::Notes(l) => l,
+        _ => None,
+    })
+}
 pub fn stats(link: &Link) -> Sender<Sample> {
     let (tx, rx) = channel::<Sample>();
     let link = link.clone();
@@ -267,20 +269,18 @@ static APPS: AtomicU64 = AtomicU64::new(0);
 pub fn apps(link: &Link) {
     let link = link.clone();
     let turn = APPS.fetch_add(1, SeqCst) + 1;
-    thread("apps", move || {
-        // Quick to read, so the bar does not wait for the list of apps to have its pins.
-        link.send(Msg::Pins(os::apps::taskbar_pins()));
-        let mut v = os::apps::installed();
-        for g in os::apps::steam() {
-            // Steam puts shortcuts of its own into the Start menu.
-            if !v.iter().any(|a| a.name == g.name) {
-                v.push(g);
-            }
-        }
-        v.sort_by_key(|a| a.name.chars().flat_map(|c| smooth_core::search::fold(c).to_lowercase()).collect::<String>());
-        // A newer scan has started in the meantime.
+    // The bar can have its pins before the full list of apps is ready.
+    helper::ask(Job::Pins, move |a| {
+        let Answer::Pins(pins) = a else { return };
         if APPS.load(SeqCst) == turn {
-            link.send(Msg::Apps(v));
+            link.send(Msg::Pins(pins));
+            helper::ask(Job::Apps, move |a| {
+                if let Answer::Apps(v) = a {
+                    if APPS.load(SeqCst) == turn {
+                        link.send(Msg::Apps(v));
+                    }
+                }
+            });
         }
     });
 }
@@ -320,32 +320,46 @@ pub fn describe(link: &Link, exe: String) {
     });
 }
 pub fn recent(link: &Link) {
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    let turn = TURN.fetch_add(1, SeqCst) + 1;
     let link = link.clone();
-    thread("recent", move || link.send(Msg::Recent(os::apps::recent(6))));
+    helper::ask(Job::Recent, move |a| {
+        let Answer::Recent(v) = a else { return };
+        if TURN.load(SeqCst) == turn {
+            link.send(Msg::Recent(v));
+        }
+    });
 }
 pub fn wallpapers(link: &Link) {
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    let turn = TURN.fetch_add(1, SeqCst) + 1;
     let link = link.clone();
-    thread("wallpapers", move || link.send(Msg::Wallpapers(os::wallpaper::choices(60))));
+    helper::ask(Job::Wallpapers, move |a| {
+        let Answer::Wallpapers(v) = a else { return };
+        if TURN.load(SeqCst) == turn {
+            link.send(Msg::Wallpapers(v));
+        }
+    });
 }
 
 static QUERY: AtomicU64 = AtomicU64::new(0);
 pub fn files(link: &Link, query: String) {
     let link = link.clone();
     let turn = QUERY.fetch_add(1, SeqCst) + 1;
-    thread("files", move || {
-        const MAX: usize = 8;
-        // Something else may be typed in the meantime.
-        let current = || QUERY.load(SeqCst) == turn;
-        let mut hits = os::files::search(&query, MAX).unwrap_or_default();
-        if current() {
-            link.send(Msg::Files(query.clone(), hits.clone()));
+    helper::ask(Job::Files(query.clone()), move |a| {
+        let Answer::Files(mut hits) = a else { return };
+        if QUERY.load(SeqCst) != turn {
+            return;
         }
-        if hits.len() < MAX && current() {
-            let more = os::files::elsewhere(&query, MAX - hits.len());
-            if !more.is_empty() && current() {
-                hits.extend(more);
-                link.send(Msg::Files(query, hits));
-            }
+        link.send(Msg::Files(query.clone(), hits.clone()));
+        if hits.len() < helper::HITS {
+            helper::ask(Job::Elsewhere(query.clone(), (helper::HITS - hits.len()) as u32), move |a| {
+                let Answer::Files(more) = a else { return };
+                if !more.is_empty() && QUERY.load(SeqCst) == turn {
+                    hits.extend(more);
+                    link.send(Msg::Files(query, hits));
+                }
+            });
         }
     });
 }
@@ -613,43 +627,13 @@ fn session_limits_find_the_last_report_across_read_boundaries() {
 }
 
 /// `screens`: the ones that need a blurred picture, as id, x, y, width, height.
-pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i32, i32)>) {
+pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<helper::Screen>) {
     // A large picture takes a while, and by then there may be another. The last one asked for counts.
     static TURN: AtomicU64 = AtomicU64::new(0);
     let turn = TURN.fetch_add(1, SeqCst) + 1;
     let link = link.clone();
-    thread("wallpaper", move || {
-        let primary = os::wallpaper::current(main.0, main.1);
-        let mut groups = std::collections::HashMap::<_, Vec<_>>::new();
-        for (id, x, y, w, h) in screens {
-            let centre = (x + w / 2, y + h / 2);
-            let picture = if centre == main { primary.clone() } else { os::wallpaper::current(centre.0, centre.1) };
-            groups.entry(picture).or_default().push((id, (w / 8).max(1) as u32, (h / 8).max(1) as u32));
-        }
-        let mut blurred = vec![];
-        let mut render = |pixels: &dyn Fn(u32, u32) -> Pixels, screens: Vec<_>| {
-            for (id, w, h) in screens {
-                let mut p = pixels(w, h);
-                p.blur(9);
-                blurred.push((id, p));
-            }
-        };
-        let small = {
-            if TURN.load(SeqCst) != turn {
-                return;
-            }
-            let targets = groups.remove(&primary).unwrap_or_default();
-            let pixels = os::wallpaper::reductions(&primary, !targets.is_empty());
-            render(&pixels, targets);
-            pixels(320, 180)
-        };
-        for (picture, targets) in groups {
-            if TURN.load(SeqCst) != turn {
-                return;
-            }
-            render(&os::wallpaper::reductions(&picture, targets.len() > 1), targets);
-        }
-        let accent = smooth_core::color::accent(&small.rgba());
+    helper::ask(Job::Wallpaper(main, screens), move |a| {
+        let Answer::Wallpaper(small, accent, blurred) = a else { return };
         if TURN.load(SeqCst) == turn {
             link.send(Msg::Wallpaper(small, accent, blurred));
         }

@@ -2,6 +2,7 @@
 //! `smooth --render bench [cores=1] [busy=2]`. The real overlay runs, in windows that stay hidden.
 //! What the compositor does with it afterwards is not in here. `painting` and `ours` are parts of the last time;
 //! the rest of it is Windows taking over what was painted.
+use crate::helper;
 use crate::overlay::{Overlay, Panel, Shown, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke, LEAP};
@@ -11,7 +12,7 @@ use smooth_compose::{Bitmap, Gfx};
 use smooth_core::config::Island;
 use smooth_core::rect;
 use smooth_motion::Motion;
-use smooth_platform as os;
+use smooth_platform::{self as os, image::Pixels};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::Result;
@@ -52,6 +53,21 @@ fn pump() {
 }
 
 impl Bench {
+    /// Nothing has been open for a while. Then the key or the button goes down, a moment before anything opens.
+    fn rest(&mut self, what: &What) {
+        self.st.icons.borrow_mut().retain(|k, _| !k.starts_with("preview:"));
+        self.o.trim();
+        self.gfx.trim();
+        while !self.gfx.rest() {
+            pump();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        os::util::give_back();
+        self.time("a key goes down after a rest", 60, |b| {
+            b.o.rehearse(&b.st, what);
+            b.refresh(topic::CLOCK);
+        });
+    }
     fn refresh(&mut self, dirty: u32) {
         self.o.refresh(&self.st, self.motion, &self.shown, dirty).expect("refresh");
     }
@@ -86,7 +102,7 @@ impl Bench {
     /// The pictures a panel asked for arrive one by one.
     fn icons(&mut self) -> Vec<(String, Option<Rc<Bitmap>>)> {
         let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
-        wanted.into_iter().map(|k| (k.clone(), crate::icons::load(&k).map(|p| Bitmap::new(p.w, p.h, p.bgra)))).collect()
+        wanted.into_iter().map(|k| (k.clone(), crate::icons::load(&k).map(|p| Bitmap::kept(p.w, p.h, p.bgra)))).collect()
     }
     fn fill(&mut self) {
         for (k, b) in self.icons() {
@@ -255,8 +271,8 @@ pub fn run(gfx: &Rc<Gfx>, mut st: State, scale: f32, cores: Option<u32>, busy: u
         ("after a rest: Weather", "(rest)", What::Weather),
     ] {
         for _ in 0..3 {
-            b.gfx.trim();
-            os::util::give_back();
+            // A button knows what it opens, the Windows key does not.
+            b.rest(if w == What::Clips { &What::Start } else { &w });
             b.time(open, 200, |b| {
                 b.panel(Some(w.clone()));
                 b.refresh(topic::VIEW);
@@ -380,6 +396,33 @@ pub fn run(gfx: &Rc<Gfx>, mut st: State, scale: f32, cores: Option<u32>, busy: u
     // The windows that are really open, for their live pictures.
     b.st.wins = real;
     b.st.switch = b.st.wins.iter().map(|w| w.hwnd).collect();
+    // Each desktop with a wallpaper of its own.
+    let picture = |w: u32, h: u32, n: u32| Pixels { w, h, bgra: (0..w * h).flat_map(|i| [(i % w / 8 + n * 30) as u8, (i / w / 4) as u8, 120, 255]).collect() };
+    for n in 0..7 {
+        let art = helper::Art::new(Box::new(helper::pack(&(picture(1536, 864, n), picture(960, 540, n), picture(480, 270, n)))));
+        let d = &mut b.st.desktops;
+        d.list.push(os::desktops::Desktop { id: n as u128 + 1, windows: b.st.wins.clone(), ..Default::default() });
+        d.art.push(n as u64);
+        d.images.insert(n as u64, art.into());
+    }
+    for (name, mode) in [("after a rest: Alt+Tab", SwitchMode::AltTab), ("after a rest: Win+Tab", SwitchMode::WinTab)] {
+        b.st.switch_mode = mode;
+        for _ in 0..4 {
+            b.rest(&What::Start);
+            if mode == SwitchMode::WinTab {
+                b.time("and Win+Tab is prepared", 60, |b| b.o.prepare_fold(&b.st, b.motion));
+            }
+            b.time(name, 300, |b| {
+                b.st.selected = 0;
+                b.panel(Some(What::Switcher));
+                b.refresh(topic::VIEW);
+            });
+            b.time("(rest)", 300, |b| {
+                b.panel(None);
+                b.refresh(topic::VIEW);
+            });
+        }
+    }
     for mode in [SwitchMode::AltTab, SwitchMode::WinTab] {
         b.st.switch_mode = mode;
         let name = if mode == SwitchMode::AltTab { "Alt+Tab" } else { "Win+Tab" };

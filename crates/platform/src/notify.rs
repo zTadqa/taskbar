@@ -31,11 +31,22 @@ pub enum Event {
     /// Everything there is, and which of it is new.
     All(Vec<Note>, Vec<u32>),
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
     Look,
     Remove(u32),
     Clear,
+}
+/// What Windows says when it is asked.
+#[derive(Debug, PartialEq)]
+pub struct Listed {
+    /// Whether it lets us read them.
+    pub allowed: bool,
+    pub ids: Vec<u32>,
+    /// `None` when the words cannot be read.
+    pub notes: Option<Vec<Note>>,
+    /// When the next one expires, or 0.
+    pub until: i64,
 }
 
 fn store() -> Option<PathBuf> {
@@ -46,51 +57,57 @@ fn stamp(db: &Path) -> Option<(SystemTime, u64)> {
     let m = std::fs::metadata(db.with_extension("db-wal")).ok()?;
     Some((m.modified().ok()?, m.len()))
 }
-/// When to ask Windows for its list. Each time takes it some 20 ms, more with every notification, so only
-/// after something was written, twice as the list may follow a moment later, and now and then to be sure.
+/// When to ask Windows for its list. Each time takes it some 20 ms, more with every notification, and 100 ms the first
+/// time, so only after something was written, twice as the list may follow a moment later, and now and then to be sure.
 struct Due {
     stamp: Option<(SystemTime, u64)>,
     more: bool,
-    asked: Option<Instant>,
+    at: Instant,
 }
 impl Due {
-    const SURE: Duration = Duration::from_secs(30);
-    fn now(&mut self, stamp: Option<(SystemTime, u64)>, must: bool, now: Instant) -> bool {
+    const SURE: Duration = Duration::from_secs(600);
+    fn now(&mut self, stamp: Option<(SystemTime, u64)>, now: Instant) -> bool {
         let changed = stamp.is_none() || stamp != self.stamp;
-        let due = must || changed || self.more || self.asked.is_none_or(|t| now.duration_since(t) >= Self::SURE);
+        let due = changed || self.more || now >= self.at;
         self.stamp = stamp;
         self.more = changed;
-        if due {
-            self.asked = Some(now);
-        }
         due
     }
 }
 
 /// Read them from the list that Windows itself keeps. The official way to the words of a notification brings
 /// some builds of Windows 11 down, along with whoever asked, as soon as there are three of them. It also leaves
-/// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those
-/// from the last time.
-fn read(ids: &[u32], known: &[Note]) -> Option<Vec<Note>> {
-    const ONE: &CStr = c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
+/// out the pictures. `None` when the list cannot be read or looks different than expected. With it comes when the
+/// first of them expires.
+fn read(ids: &[u32]) -> Option<(Vec<Note>, i64)> {
+    const ONE: &CStr =
+        c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime, n.ExpiryTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
+    let time = |t: String| t.parse::<i64>().unwrap_or(0) / 10_000_000 - 11_644_473_600;
+    let (mut out, mut until) = (Vec::<Note>::new(), 0);
+    if ids.is_empty() {
+        return Some((out, until));
+    }
     let db = Db::open(&store()?)?;
-    let mut out = vec![];
     for id in ids {
-        let Some([xml, sender, at]) = db.rows(ONE, *id as i64)?.pop().and_then(|r| <[String; 3]>::try_from(r).ok()) else { continue };
+        let Some([xml, sender, at, end]) = db.rows(ONE, *id as i64)?.pop().and_then(|r| <[String; 4]>::try_from(r).ok()) else { continue };
+        let end = time(end);
+        if end > crate::util::now() && (until == 0 || end < until) {
+            until = end;
+        }
         let mut lines = lines(&xml);
         let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
         out.push(Note {
             id: *id,
-            app: known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
+            app: out.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
             aumid: sender,
             title,
             body: lines.join("\n"),
-            at: at.parse::<i64>().unwrap_or(0) / 10_000_000 - 11_644_473_600,
+            at: time(at),
             face: face(&xml),
             link: link(&xml),
         });
     }
-    Some(out)
+    Some((out, until))
 }
 /// The official way, in case the other one stops working.
 fn ask(n: &UserNotification) -> Result<Note> {
@@ -118,55 +135,85 @@ fn ask(n: &UserNotification) -> Result<Note> {
     })
 }
 
-pub fn start(post: Post<Event>) -> Sender<Cmd> {
+/// Do what `cmd` says, then ask Windows for its list. `None` when it does not answer. What it brings along for that takes
+/// 2 MB and never goes again: nothing for a program that stays. `every_way`: also the one that may bring us down.
+pub fn look(cmd: Cmd, every_way: bool) -> Option<Listed> {
+    let no = Listed { allowed: false, ids: vec![], notes: None, until: 0 };
+    let Ok(l) = UserNotificationListener::Current() else { return Some(no) };
+    let allowed = |s: Result<UserNotificationListenerAccessStatus>| s.is_ok_and(|s| s == UserNotificationListenerAccessStatus::Allowed);
+    if !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join())) {
+        return Some(no);
+    }
+    match cmd {
+        Cmd::Look => {}
+        Cmd::Remove(id) => drop(l.RemoveNotification(id)),
+        Cmd::Clear => drop(l.ClearNotifications()),
+    }
+    let list = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()).ok()?;
+    let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();
+    let (mut notes, until) = read(&ids).map_or((None, 0), |(n, u)| (Some(n), u));
+    // Avoid the three-notification WinRT crash described above.
+    if every_way && ids.len() < 3 {
+        let notes = notes.get_or_insert_default();
+        for n in &list {
+            if n.Id().is_ok_and(|id| !notes.iter().any(|v| v.id == id)) {
+                notes.extend(ask(&n));
+            }
+        }
+    }
+    Some(Listed { allowed: true, ids, notes, until })
+}
+
+/// `far` does what `look` does, somewhere else.
+pub fn start(post: Post<Event>, far: impl Fn(Cmd, bool) -> Option<Listed> + Send + 'static) -> Sender<Cmd> {
     let (tx, rx) = channel();
     // Establish the startup baseline before the first polling interval.
     let _ = tx.send(Cmd::Look);
     crate::util::thread("notifications", move || {
-        let Ok(l) = UserNotificationListener::Current() else { return post(Event::Denied) };
-        let allowed = |s: Result<UserNotificationListenerAccessStatus>| s.is_ok_and(|s| s == UserNotificationListenerAccessStatus::Allowed);
-        if !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join())) {
-            post(Event::Denied);
-        }
         let mut last: Vec<Note> = vec![];
         // What there was at the last look, words or not.
         let (mut looked, mut late): (Vec<u32>, u32) = (vec![], 0);
         let mut seen: Option<HashSet<u32>> = None;
         let mut reconcile = true;
-        let mut retry: Option<Instant> = None;
         let store = store();
-        let mut due = Due { stamp: None, more: false, asked: None };
+        let mut due = Due { stamp: None, more: false, at: Instant::now() };
         loop {
             // The change event only works for packaged apps, so look every now and then.
-            match rx.recv_timeout(Duration::from_millis(1500)) {
-                Ok(Cmd::Remove(id)) => {
-                    reconcile = true;
-                    let _ = l.RemoveNotification(id);
-                }
-                Ok(Cmd::Clear) => {
-                    reconcile = true;
-                    let _ = l.ClearNotifications();
-                }
-                Ok(Cmd::Look) | Err(RecvTimeoutError::Timeout) => {}
+            let cmd = match rx.recv_timeout(Duration::from_millis(1200)) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Timeout) => Cmd::Look,
                 Err(_) => break,
+            };
+            if cmd != Cmd::Look {
+                reconcile = true;
+                due.at = Instant::now();
             }
-            let must = reconcile || late > 0 || retry.is_some_and(|t| Instant::now() >= t);
-            if !due.now(store.as_deref().and_then(stamp), must, Instant::now()) {
+            let stamp = store.as_deref().and_then(stamp);
+            if !due.now(stamp, Instant::now()) {
                 continue;
             }
-            if !allowed(l.GetAccessStatus()) {
+            // Asked without end, where nothing tells of a change, Windows is better asked right here.
+            let answer = if stamp.is_some() { far(cmd, late >= 5) } else { look(cmd, late >= 5) };
+            let Some(l) = answer else {
+                due.at = Instant::now() + Duration::from_secs(30);
+                continue;
+            };
+            due.at = Instant::now() + Due::SURE;
+            if !l.allowed {
+                post(Event::Denied);
                 continue;
             }
-            let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) else { continue };
-            let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();
-            if !reconcile && late == 0 && retry.is_none_or(|t| Instant::now() < t) && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
-                continue;
+            if l.until > 0 {
+                let left = Duration::from_secs((l.until - crate::util::now()).max(0) as u64 + 1);
+                due.at = due.at.min(Instant::now() + left);
             }
+            let ids = l.ids;
             let seen = seen.get_or_insert_with(|| ids.iter().copied().collect());
-            let mut now = match if ids.is_empty() { Some(vec![]) } else { read(&ids, &last) } {
+            let mut now = match l.notes {
                 Some(v) => v,
                 None if late < 5 => {
                     late += 1;
+                    due.at = Instant::now();
                     continue;
                 }
                 None => vec![],
@@ -177,17 +224,11 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                     now.push(old.clone());
                 }
             }
-            // Avoid the three-notification WinRT crash described above. If the
-            // database stays incomplete, back off without forgetting the missing IDs.
-            if now.len() < ids.len() && late >= 5 && ids.len() < 3 {
-                for n in &list {
-                    if n.Id().is_ok_and(|id| !now.iter().any(|v| v.id == id)) {
-                        now.extend(ask(&n));
-                    }
-                }
+            // The words may follow a moment later. If they never do, back off without forgetting the missing IDs.
+            late = if now.len() < ids.len() && late < 5 && (late > 0 || ids != looked) { late + 1 } else { 0 };
+            if late > 0 {
+                due.at = Instant::now();
             }
-            late = if now.len() < ids.len() && late < 5 && (retry.is_none() || ids != looked) { late + 1 } else { 0 };
-            retry = (late == 0 && now.len() < ids.len()).then(|| Instant::now() + Duration::from_secs(30));
             looked = ids;
             now.retain(|n| !n.title.is_empty() || !n.body.is_empty());
             now.sort_by_key(|n| std::cmp::Reverse(n.at));
@@ -216,16 +257,19 @@ mod tests {
     fn windows_is_asked_only_after_a_change() {
         let (t, s) = (Instant::now(), |n| Some((SystemTime::UNIX_EPOCH, n)));
         let at = |n| t + Duration::from_secs(n);
-        let mut d = Due { stamp: None, more: false, asked: None };
-        assert!(d.now(s(1), false, at(0)));
-        assert!(d.now(s(1), false, at(1)), "the list may come after the file");
-        assert!(!d.now(s(1), false, at(2)));
-        assert!(d.now(s(1), true, at(3)));
-        assert!(!d.now(s(1), false, at(4)));
-        assert!(d.now(s(2), false, at(5)) && d.now(s(2), false, at(6)) && !d.now(s(2), false, at(7)));
-        assert!(!d.now(s(2), false, at(35)) && d.now(s(2), false, at(36)));
+        let mut d = Due { stamp: None, more: false, at: at(0) };
+        assert!(d.now(s(1), at(0)));
+        d.at = at(600);
+        assert!(d.now(s(1), at(1)), "the list may come after the file");
+        assert!(!d.now(s(1), at(2)));
+        d.at = at(3);
+        assert!(d.now(s(1), at(3)));
+        d.at = at(603);
+        assert!(!d.now(s(1), at(4)));
+        assert!(d.now(s(2), at(5)) && d.now(s(2), at(6)) && !d.now(s(2), at(7)));
+        assert!(!d.now(s(2), at(602)) && d.now(s(2), at(603)));
         // A file that cannot be seen: ask every time, as before.
-        assert!(d.now(None, false, at(37)) && d.now(None, false, at(38)) && d.now(None, false, at(39)));
+        assert!(d.now(None, at(604)) && d.now(None, at(605)) && d.now(None, at(606)));
     }
 
     #[test]

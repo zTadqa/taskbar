@@ -9,6 +9,7 @@ mod desk;
 mod desktops;
 mod drop;
 mod guard;
+mod helper;
 mod icons;
 mod input;
 mod install;
@@ -78,6 +79,9 @@ fn main() {
         }
     };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if first == "--helper" {
+        helper::serve();
+    }
     smooth_core::i18n::set_polish(util::system_look().polish);
     match first {
         "" if install::opened_as_setup() => end(install::setup()),
@@ -136,7 +140,9 @@ fn run(trial: bool) {
         let _ = std::fs::write(util::data_dir().join("crash.txt"), text);
         before(p);
     }));
-    match std::panic::catch_unwind(|| app::start(how)) {
+    let result = std::panic::catch_unwind(|| app::start(how));
+    helper::stop();
+    match result {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             taskbar::give_back(PATIENCE);

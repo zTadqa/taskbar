@@ -158,16 +158,19 @@ again. Nothing is installed without that click, and your settings stay. Looking 
 
 ## What it costs
 
-Release build, Ryzen 7 9800X3D, Radeon RX 7900 XTX, Windows 11 build 26300, December 2026:
+Release build, Ryzen 7 9800X3D, Radeon RX 7900 XTX, Windows 11 build 26300, December 2026. Memory was measured again for 0.8.2, on another
+computer with the same build of Windows and one 1920 × 1200 screen:
 
 | | |
 |---|---|
-| Program file | 3.8 MB, nothing beside it |
+| Program file | 4.3 MB, nothing beside it |
 | From starting it to seeing the bar | 120–150 ms |
-| Private memory, one 1080p screen | 25 MB; 36 MB after Start has shown its apps |
-| Private memory, three screens | 37 MB |
+| Memory 90 seconds after Start, Win+Tab and Quick settings were open | 17 MB (0.8.1: 56 MB) |
+| Memory just after the last of them has closed | 69 MB (0.8.1: 90 MB) |
 | Processor while nothing is touched | 0.4–0.9 % of one core (of sixteen), with the memory, processor and disk islands on |
 | The guard process | under 1 MB |
+
+Memory is what Smooth holds in RAM by itself plus what it shares with Windows for painting, which the Task Manager does not show.
 
 The interface sleeps between events, and the compositor moves things at the refresh rate of each screen without it. Processor
 time at rest comes from reading the load for the islands every two seconds, and from the sound wave while music plays.

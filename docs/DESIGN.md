@@ -130,15 +130,31 @@ In Start the handle beside the list stays and can be dragged; its place comes fr
 each other. Other panels only show for a moment how far they are.
 
 Weather keeps the pixels of a colour glyph at each size, scale and fractional position. The pictures together take
-at most half a MiB of pixels. Changing the font or replacing the device releases them. `Gfx::trim`
-does not: nearly every opening comes after one, and drawing them anew would take 35 ms each time instead of 4.
+at most half a MiB of pixels. Changing the font releases them. `Gfx::trim` and `Gfx::rest`
+do not: nearly every opening comes after one, and drawing them anew would take 35 ms each time instead of 4.
 
 Direct2D draws into composition surfaces. The device is WARP, Windows' software rasteriser: the pictures are small and
 rarely change, and on the computer this was written on the driver of a hardware device alone took the program from 31 to 110 MB. The blur, the springs and the blending are done by
 the compositor on the graphics card either way. The device can be lost at any time, so everything on it can be rebuilt.
 
+There are two devices, and most of the time none. The one for the bar paints on the interface's thread: otherwise WARP calls up to 14 threads
+even for a new figure on the clock, and keeps 0.9 MB for each. The one for what opens (`Gfx::big`) paints with every core and goes as a
+whole 20 seconds after the last panel has closed, because Windows keeps the surfaces of a device that stays.
+
+When nothing was painted for five seconds the bar's device goes too (`Gfx::rest`). First each picture is copied into a swap chain that is
+presented once, and its brush shows the handle of that. The change waits for the next tick: a copy that has not arrived yet would be a hole in
+the bar. The copy is what Microsoft documents `ICompositionDrawingSurfaceInterop2::CopySurface` for; that the picture outlives swap chain and
+device is not documented, only tested. Should the copy fail, the device stays. When the computer wakes up or the display changes, all that
+Windows holds is painted again (`Gfx::recover`).
+
+A fresh device paints its first page slowly. So when the Windows key, Alt or a button that opens something goes down, `App::get_ready`
+paints that page where nobody sees it, and it is warm by the time the key or the button comes up.
+
+Pictures are brought to their size here (`shapes/filter.rs`, the same curve as Direct2D's best filter). Direct2D does it on the device, with
+memory that stays there.
+
 Icons are taken straight from the files they are in. The usual way, `IShellItemImageFactory`, leaves every icon it has touched in a list of the shell's, at
-256×256 and for as long as the process lives, which made 48 MB for some 230 apps.
+256×256 and for as long as the process lives, which made 48 MB for some 230 apps. They are kept packed (`compose/pack.rs`), a third of the size.
 
 ## The loop
 
@@ -161,6 +177,10 @@ Four things learned the hard way:
 Slow work (files, network, icons, sound, media) lives on other threads and answers with messages. That includes writing the settings and
 lists to the disk; only when the program or the session ends does the interface wait for it. Pictures that arrive within 60 ms are
 painted together.
+
+Whatever brings a lot along, such as shell extensions, codecs and the notification platform, runs in a second copy of the program,
+`smooth --helper` (`shell/helper.rs`), and goes with it after ten seconds without work. If the copy cannot be started or breaks, the same
+work is done in the program itself.
 
 A movement starts when the interface's thread is back in `GetMessageW`, so whatever holds that thread up is seen as a hitch. On a busy
 computer most of that was waiting for the processor. The process therefore runs one priority class above normal: the threads WARP paints
@@ -217,8 +237,9 @@ Clicking a neighbour, Ctrl+Left or Right and Page Up or Down turn the page. The 
 200 ms, starting 18 ms apart. Typing matches the start of each word across desktops. A fold shows the number
 of matches or goes dim. If the open sheet has none, Enter takes you to the first desktop that does.
 
-A worker reads Explorer's desktop IDs and ignores names and pictures left behind by deleted desktops. It keeps
-a sharp and a blurred copy of each wallpaper until the file changes. Only Win+Tab asks for windows the shell
+A worker reads Explorer's desktop IDs and ignores names and pictures left behind by deleted desktops. A sharp and
+two blurred copies of each wallpaper are in a file in `desktops` beside the settings, some 8 MB for each, until the wallpaper
+changes. They are mapped into memory while Win+Tab is open. Only Win+Tab asks for windows the shell
 has hidden on other desktops. `IVirtualDesktopManager::GetWindowDesktopId` tells us where each belongs.
 The ordinary window list, the bar and Alt+Tab never see them.
 
@@ -374,6 +395,8 @@ crash. Alarms and headphones that want to connect keep their banner, because our
 Windows gives other programs the words of a notification but not its picture. That is in the original text, which Windows keeps in
 `wpndatabase.db`; it is opened read-only, with the SQLite that comes with Windows, and only when there is a new notification. If that ever stops working, the icon of the app
 is shown instead.
+
+The helper lists the notifications, and only when `wpndatabase.db-wal` was written, when one of them runs out, or after ten minutes.
 
 The same text can say where a click leads. An address that anybody can open is opened; what only the sender understands is not guessed at, and the app
 comes forward instead. A message never puts a window away, as a click on the icon does.

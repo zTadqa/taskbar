@@ -29,6 +29,16 @@ pub struct Cx<'a> {
     pub scale: f32,
     pub lens: &'a Lens,
 }
+impl Cx<'_> {
+    /// The device that paints this: what is on the bar, or comes and goes beside it, is too little for the second one.
+    pub fn device(&self, w: &What) -> Rc<Gfx> {
+        if matches!(w, What::Island(_) | What::Tip(_) | What::Toast(_)) {
+            self.gfx.clone()
+        } else {
+            self.gfx.big()
+        }
+    }
+}
 
 /// How much an icon grows right under the pointer.
 const GROWTH: f32 = 1.16;
@@ -1448,6 +1458,8 @@ pub struct Surface {
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
+        let gfx = cx.device(what);
+        let cx = &Cx { gfx: &gfx, ..*cx };
         let mut s = Self::blank(cx, style, overlay, what, r, anchor)?;
         s.page.paint(cx, what, r, false)?;
         s.page.deal(cx, None)?;
@@ -1456,6 +1468,8 @@ impl Surface {
 
     /// Allocate the visual tree without drawing any window titles or pictures.
     pub fn blank(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
+        let gfx = cx.device(what);
+        let cx = &Cx { gfx: &gfx, ..*cx };
         let glass = Glass::new(cx.gfx, overlay)?;
         if matches!(what, What::Menu(_)) {
             glass.over()?;
@@ -1474,6 +1488,8 @@ impl Surface {
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
+        let gfx = cx.device(what);
+        let cx = &Cx { gfx: &gfx, ..*cx };
         if cx.motion.reduced {
             self.page.arrive()?;
             self.page.settle()?;

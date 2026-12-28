@@ -1,7 +1,7 @@
 //! A fixed stage at the reference size, without the bar. Only the data and the
 //! contents of the fake windows are specific to this offscreen view.
 use super::*;
-use crate::{desktops::Art, views::fold};
+use crate::{helper, views::fold};
 use smooth_compose::painter::Align;
 use smooth_core::fold::EYE;
 use windows_numerics::Matrix4x4;
@@ -30,13 +30,13 @@ pub(super) fn sample(gfx: &Rc<Gfx>, st: &mut State, n: usize) -> Result<()> {
             })
             .collect();
         d.list.push(os::desktops::Desktop { id: i as u128 + 1, name, windows, ..Default::default() });
-        d.art.push(index);
+        d.art.push(index as u64);
         let image = wallpaper(index);
         let mut blur = image.thumbnail(480, 282);
         blur.blur(11);
         let mut clear = image.thumbnail(960, 564);
         clear.blur(3);
-        d.images.insert(index, Art { large: Some((Bitmap::new(image.w, image.h, image.bgra), Bitmap::new(clear.w, clear.h, clear.bgra))), soft: Bitmap::new(blur.w, blur.h, blur.bgra) });
+        d.images.insert(index as u64, helper::Art::new(Box::new(helper::pack(&(image, clear, blur)))).into());
     }
     for a in &st.apps {
         let icon = if let Some(b) = demo_icon(gfx, st, &a.id) {

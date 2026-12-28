@@ -42,11 +42,9 @@ pub struct Rack {
     /// Faded out, but not closed.
     pub away: bool,
     full: Fold,
-    art: Vec<usize>,
+    art: Vec<u64>,
     query: String,
     reduced: bool,
-    /// Painted while the large wallpapers were put away.
-    pub rough: bool,
 }
 
 struct Face {
@@ -151,22 +149,7 @@ impl Rack {
         root.Children()?.InsertAtTop(&add.visual)?;
         add.paint(48., 48., cx.scale, |p| fold::plus(p, cx.st))?;
         let full = fold::layout(cx.st, cx.ctx, true);
-        Ok(Self {
-            root,
-            camera,
-            behind,
-            add,
-            faces: vec![],
-            controls: None,
-            layout: full.clone(),
-            closing: None,
-            away: false,
-            full,
-            art: vec![],
-            query: String::new(),
-            reduced: cx.motion.reduced,
-            rough: false,
-        })
+        Ok(Self { root, camera, behind, add, faces: vec![], controls: None, layout: full.clone(), closing: None, away: false, full, art: vec![], query: String::new(), reduced: cx.motion.reduced })
     }
 
     /// Cache the wallpaper surfaces with the rest of the style. Nothing is attached
@@ -185,7 +168,7 @@ impl Rack {
         self.away &= !(start || returning);
         let turn = self.layout.open != f.open;
         let geometry = start || returning || f != self.layout || self.reduced != cx.motion.reduced;
-        let paint = self.faces.is_empty() || turn || f.sheet != self.layout.sheet || self.art != st.desktops.art || dirty == topic::ALL || self.behind.stale() || self.rough && !st.desktops.lean();
+        let paint = self.faces.is_empty() || turn || f.sheet != self.layout.sheet || self.art != st.desktops.art || dirty == topic::ALL || self.behind.stale();
         let query = st.draft(crate::state::Field::Filter);
         let sides = paint || f != self.layout || self.query != query || dirty & (topic::ICONS | topic::EDIT | topic::APPS) != 0;
         if !geometry && !sides {
@@ -195,7 +178,6 @@ impl Rack {
         self.reduced = cx.motion.reduced;
         let stage = f.stage.scale(k);
         if paint {
-            self.rough = false;
             self.root.SetSize(Vector2 { X: stage.w, Y: stage.h })?;
             self.root.SetOffset(Vector3 { X: stage.x, Y: stage.y, Z: 0. })?;
             let d = EYE * k;
@@ -234,7 +216,6 @@ impl Rack {
             };
             if paint || leaf.is_some() && f != self.layout {
                 face.paint(cx, &f, leaf)?;
-                self.rough |= st.desktops.lean();
             }
             if let Some(l) = leaf.filter(|_| sides) {
                 face.label.paint(l.face.w, l.face.h, k, |p| fold::label(&Ui::new(p, st, cx.ctx), &f, l))?;

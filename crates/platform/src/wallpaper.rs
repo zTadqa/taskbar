@@ -14,7 +14,7 @@ fn desktop() -> Result<IDesktopWallpaper> {
 }
 
 /// The picture shown at a point of the desktop, or a plain colour if there is none.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Picture {
     File(String),
     Colour(u8, u8, u8),

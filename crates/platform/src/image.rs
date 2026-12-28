@@ -1,9 +1,12 @@
 //! Pictures in and out of memory: icons, files, bitmaps.
+use std::os::windows::io::AsRawHandle;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Premultiplied BGRA.
@@ -16,6 +19,35 @@ pub struct Pixels {
 impl std::fmt::Debug for Pixels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}x{}", self.w, self.h)
+    }
+}
+
+/// A file seen as memory. Windows brings in what is looked at, and takes it back whenever it likes.
+pub struct Mapped(MEMORY_MAPPED_VIEW_ADDRESS, usize);
+impl Mapped {
+    pub fn open(path: &std::path::Path) -> Result<Mapped> {
+        let file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len() as usize;
+        unsafe {
+            let map = Owned::new(CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, None)?);
+            let at = MapViewOfFile(*map, FILE_MAP_READ, 0, 0, size);
+            if at.Value.is_null() {
+                return Err(Error::from_thread());
+            }
+            // Together, not page by page as they are touched.
+            let _ = PrefetchVirtualMemory(GetCurrentProcess(), &[WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: at.Value, NumberOfBytes: size }], 0);
+            Ok(Mapped(at, size))
+        }
+    }
+}
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.0.Value as _, self.1) }
+    }
+}
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        let _ = unsafe { UnmapViewOfFile(self.0) };
     }
 }
 

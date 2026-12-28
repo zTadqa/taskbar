@@ -12,6 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
+    /// The Windows key goes down. Something may open once it, or the next key, is let go.
+    Ready,
     /// The Windows key on its own.
     Win,
     Lock,
@@ -405,6 +407,11 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         SWITCHING.store(false, Relaxed);
                         if let Some(p) = post.as_ref() {
                             p(Key::SwitchDone);
+                        }
+                    }
+                    if down && matches!(v, VK_LWIN | VK_RWIN) && !m.win && (on.win || on.win_tab) {
+                        if let Some(p) = post.as_ref() {
+                            p(Key::Ready);
                         }
                     }
                     let v = m.step(k.vkCode as u16, down, &on);
