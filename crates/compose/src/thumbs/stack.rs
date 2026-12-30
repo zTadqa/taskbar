@@ -143,23 +143,49 @@ impl Layer {
             animation(dev, &path.pieces, path.end.max(0.001), path.target)
         };
         unsafe {
-            let k = curve(0)?;
-            self.scale.SetScaleX(&k)?;
-            self.scale.SetScaleY(&k)?;
-            self.place.SetOffsetX(&curve(1)?)?;
-            self.place.SetOffsetY(&curve(2)?)?;
+            // Constants are common on a turn. Set them explicitly so a reversal
+            // also cancels any old animation attached to that property.
+            let fixed = |i: usize| {
+                let p = &curves[i];
+                (p.pieces.len() == 1 && p.pieces[0].1 == [p.target, 0., 0., 0.]).then_some(p.target)
+            };
+            if let Some(k) = fixed(0) {
+                self.scale.SetScaleX2(k)?;
+                self.scale.SetScaleY2(k)?;
+            } else {
+                let k = curve(0)?;
+                self.scale.SetScaleX(&k)?;
+                self.scale.SetScaleY(&k)?;
+            }
             let clip = &self.clip;
-            clip.SetLeft(&curve(3)?)?;
-            clip.SetTop(&curve(4)?)?;
-            clip.SetRight(&curve(5)?)?;
-            clip.SetBottom(&curve(6)?)?;
-            let q = curve(7)?;
-            clip.SetTopLeftRadiusX(&q)?;
-            clip.SetTopLeftRadiusY(&q)?;
-            clip.SetTopRightRadiusX(&q)?;
-            clip.SetTopRightRadiusY(&q)?;
-            // The lower corners stay square: the caption goes on from there.
-            self.visual.SetOpacity(&curve(8)?)?;
+            macro_rules! channel {
+                ($slot:expr, $obj:expr, $value:ident, $path:ident) => {
+                    if let Some(x) = fixed($slot) {
+                        $obj.$value(x)?;
+                    } else {
+                        $obj.$path(&curve($slot)?)?;
+                    }
+                };
+            }
+            channel!(1, self.place, SetOffsetX2, SetOffsetX);
+            channel!(2, self.place, SetOffsetY2, SetOffsetY);
+            channel!(3, clip, SetLeft2, SetLeft);
+            channel!(4, clip, SetTop2, SetTop);
+            channel!(5, clip, SetRight2, SetRight);
+            channel!(6, clip, SetBottom2, SetBottom);
+            if let Some(q) = fixed(7) {
+                clip.SetTopLeftRadiusX2(q)?;
+                clip.SetTopLeftRadiusY2(q)?;
+                clip.SetTopRightRadiusX2(q)?;
+                clip.SetTopRightRadiusY2(q)?;
+            } else {
+                let q = curve(7)?;
+                clip.SetTopLeftRadiusX(&q)?;
+                clip.SetTopLeftRadiusY(&q)?;
+                clip.SetTopRightRadiusX(&q)?;
+                clip.SetTopRightRadiusY(&q)?;
+            }
+            channel!(8, self.visual, SetOpacity2, SetOpacity);
         }
         Ok(())
     }
@@ -319,16 +345,32 @@ impl Stack {
                 seen.push(r);
             }
         }
-        flight.sheets.retain(|s| !s.small || behind.contains(&s.source));
-        // A restored window has a place to go to now.
-        flight.sheets.retain(|s| !(self.chosen == Some(s.source) && self.order.iter().any(|o| o.hwnd == s.source && o.minimized)));
         for (src, shape) in self.order.iter().zip(shapes) {
-            if flight.sheets.iter().any(|s| s.source == src.hwnd) || src.minimized && src.tile.w <= 0.0 || unsafe { !IsWindow(Some(HWND(src.hwnd as _))).as_bool() } {
+            let previous = flight.sheets.iter().position(|s| s.source == src.hwnd);
+            let small = behind.contains(&src.hwnd) && src.tile.w > 0.;
+            let restored = self.chosen == Some(src.hwnd) && src.minimized;
+            if let Some(i) = previous {
+                if !restored && (!flight.sheets[i].small || small) {
+                    continue;
+                }
+            }
+            if src.minimized && src.tile.w <= 0.0 || unsafe { !IsWindow(Some(HWND(src.hwnd as _))).as_bool() } {
                 continue;
             }
-            // One window that will not have its picture taken must not cost the others their movement.
-            if let Ok(sheet) = Sheet::new(tree, win, src.hwnd, self.screen, (behind.contains(&src.hwnd) && src.tile.w > 0.0).then_some(src.tile), shape) {
-                flight.sheets.push(sheet);
+            // A quick click may promote a preview while it is still rising. The transform
+            // and clip use screen pixels at either resolution. Keep their original clock.
+            if let Ok(mut sheet) = Sheet::new(tree, win, src.hwnd, self.screen, small.then_some(src.tile), shape) {
+                if let Some(i) = previous {
+                    let old = &mut flight.sheets[i];
+                    sheet.curves = old.curves.take();
+                    sheet.start = old.start;
+                    *old = sheet;
+                } else {
+                    flight.sheets.push(sheet);
+                }
+            } else if let Some(i) = previous.filter(|_| restored) {
+                // Do not retain the parking coordinates of a minimised window.
+                flight.sheets.remove(i);
             }
         }
         if flight.sheets.is_empty() && !self.order.is_empty() && !self.browsing {
@@ -367,7 +409,7 @@ impl Stack {
                 home[8] = 0.0;
                 // It has no place on the screen, so it comes up with its tile.
                 for i in [2, 4, 6] {
-                    home[i] += self.screen.scale * if turn { 16.0 } else { 14.0 };
+                    home[i] += self.screen.scale * if turn { lift::RISE_PX } else { 14.0 };
                 }
             }
             let (from, to) = if self.returning { (tile, home) } else { (home, tile) };
@@ -507,6 +549,30 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_rising_preview_keeps_the_clip_and_opacity_in_phase() {
+        let tile = pose(rect(32., 87., 480., 255.), 0.25, 32., 87., 14., 1.);
+        let full = pose(rect(0., 0., 1920., 1020.), 1., 0., 0., 0., 1.);
+        let mut start = tile;
+        start[8] = 0.;
+        for i in [2, 4, 6] {
+            start[i] += lift::RISE_PX;
+        }
+        let wait = lift::stagger(0);
+        let rise = flight_curves(start.map(|x| (x, 0.)), tile, wait, wait + lift::RISE);
+        for t in [0.01, wait, 0.105, 0.18, 0.26] {
+            let at = rise.each_ref().map(|c| c.at(t));
+            let paths = flight_curves(at, full, 0., CLOSE);
+            assert_eq!(paths.each_ref().map(|c| c.at(0.)), at);
+            assert_eq!(paths.each_ref().map(|c| c.at(CLOSE).0), full);
+            for ms in 0..=240 {
+                let p = paths.each_ref().map(|c| c.at(ms as f32 / 1000.).0);
+                assert!((p[2] - p[4]).abs() < 0.001);
+                assert!((0.0..=1.001).contains(&p[8]));
+            }
+        }
+    }
+
+    #[test]
     fn compositor_accepts_the_clip_and_curves_without_a_window() -> Result<()> {
         unsafe {
             let dev: IDCompositionDesktopDevice = DCompositionCreateDevice2(None)?;
@@ -523,6 +589,9 @@ mod tests {
             assert_eq!(back.each_ref().map(|c| c.at(0.)), now);
             assert_eq!(back.each_ref().map(|c| c.at(CLOSE).0), start);
             layer.animate(&dev, &back)?;
+            dev.Commit()?;
+            let fixed = flight_curves(end.map(|v| (v, 0.)), end, 0., CLOSE);
+            layer.animate(&dev, &fixed)?;
             dev.Commit()
         }
     }

@@ -5,7 +5,7 @@ use smooth_core::i18n::tr;
 use smooth_core::release::Version;
 use smooth_core::store::write_atomic;
 use smooth_core::APP;
-use smooth_platform::{apps, clean_task, taskbar, util};
+use smooth_platform::{apps, clean_task, logon, taskbar, util};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -32,18 +32,62 @@ fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, m.to_string())
 }
 
-pub fn autostart() -> bool {
-    let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
-    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
+const LOGON: &str = "LogonTask";
+
+fn scheduled() -> bool {
+    util::reg_u32(HKEY_CURRENT_USER, REMOVE, LOGON) == Some(1)
 }
+
+fn run_command() -> Option<String> {
+    let approval = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP);
+    approved(util::reg_text(HKEY_CURRENT_USER, RUN, APP), approval.as_deref())
+}
+
+fn approved(command: Option<String>, approval: Option<&[u8]>) -> Option<String> {
+    command.filter(|_| !approval.and_then(|b| b.first()).is_some_and(|b| b & 1 != 0))
+}
+
+pub fn autostart() -> bool {
+    run_command().is_some() || scheduled() && logon::enabled(&home().join("smooth.exe"))
+}
+
+// Keep the existing Run entry until Windows has accepted the new, per-user trigger.
+// A policy or a disabled scheduler must never leave the user without a bar.
+fn upgrade_start(file: &Path) {
+    let old = format!("\"{}\"", file.display());
+    if run_command().as_deref() != Some(&old) || logon::set(file, true).is_err() {
+        return;
+    }
+    if run_command().as_deref() == Some(&old) && util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, LOGON, 1).is_ok() {
+        util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_none() {
+            return;
+        }
+    }
+    if logon::set(file, false).is_ok() {
+        util::reg_delete(HKEY_CURRENT_USER, REMOVE, LOGON);
+    }
+}
+
 pub fn set_autostart(on: bool) -> Done {
-    util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
-    if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
+    let installed = home().join("smooth.exe");
+    if scheduled() {
+        logon::set(&installed, on)?;
+        if !on {
+            util::reg_delete(HKEY_CURRENT_USER, REMOVE, LOGON);
+        }
+        util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+    } else if on {
+        let file = exe();
+        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", file.display()))?;
+        util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+        if file == installed {
+            upgrade_start(&file);
+        }
     } else {
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
-        Ok(())
     }
+    Ok(())
 }
 
 fn folder(var: &str, rest: &str) -> PathBuf {
@@ -141,11 +185,11 @@ pub fn install() -> Done {
     for (k, v) in [("EstimatedSize", size), ("NoModify", 1), ("NoRepair", 1)] {
         util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, k, v)?;
     }
+    if from != to && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
+        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
+    }
+    upgrade_start(&to);
     if from != to {
-        // From now on Windows starts the installed copy, not the downloaded one.
-        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
-            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
-        }
         Command::new(&to).spawn().map_err(wrong)?;
     }
     Ok(())
@@ -160,6 +204,7 @@ pub fn refresh() {
     let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
     let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", env!("CARGO_PKG_VERSION"));
     let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
+    upgrade_start(&to);
 }
 
 /// Undo all of it. Settings and lists are deleted only when the user says so.
@@ -345,6 +390,16 @@ pub fn claude_line() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upgrading_never_enables_a_missing_or_disabled_startup_entry() {
+        let cmd = Some(String::from("smooth.exe"));
+        assert_eq!(approved(None, None), None);
+        assert_eq!(approved(cmd.clone(), Some(&[3; 12])), None);
+        assert_eq!(approved(cmd.clone(), Some(&[7; 12])), None);
+        assert_eq!(approved(cmd.clone(), Some(&[2; 12])), cmd);
+        assert_eq!(approved(cmd.clone(), None), cmd);
+    }
+
     #[test]
     fn only_the_setup_installs_itself() {
         for yes in ["Smooth-Setup.exe", "smooth-setup (1).exe"] {

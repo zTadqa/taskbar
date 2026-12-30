@@ -4,6 +4,7 @@ pub mod effect;
 pub mod gfx;
 pub mod glass;
 mod pack;
+pub use pack::{pack as pack_pixels, unpack_checked};
 pub mod painter;
 pub mod parts;
 pub mod play;

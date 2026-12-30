@@ -64,6 +64,12 @@ fn class(h: HWND) -> String {
     let n = unsafe { GetClassNameW(h, &mut b) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
+/// The Windows volume flyout can sit above even a topmost taskbar.
+pub fn flyout_at(x: i32, y: i32) -> bool {
+    let h = unsafe { WindowFromPoint(POINT { x, y }) };
+    !h.is_invalid() && class(h) == "XamlExplorerHostIslandWindow"
+}
+
 fn cloak(h: HWND) -> u32 {
     let mut v = 0u32;
     unsafe {

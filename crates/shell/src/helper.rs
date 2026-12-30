@@ -108,31 +108,57 @@ impl Job {
     }
 }
 
-/// The pictures of a virtual desktop, one after the other in a file: too large to hold on to, and too slow to make once
-/// Win+Tab is pressed.
+/// A narrow desktop leaf only needs a few columns of its wallpaper. Store the
+/// sharp image in vertical bands, with one band each for the two blurred views.
+/// A band is raw BGRA unless lossless compression at least halves its size.
+const ART_FORMAT: &[u8; 4] = b"SMA2";
+const BAND: u32 = 96;
+
 pub struct Art {
     data: Box<dyn AsRef<[u8]>>,
-    at: [(u32, u32, usize); 3],
+    planes: [Plane; 3],
 }
+
+#[derive(Default)]
+struct Plane {
+    w: u32,
+    h: u32,
+    step: u32,
+    bands: Vec<std::ops::Range<usize>>,
+}
+
 #[derive(Clone, Copy)]
 pub enum Look {
     Sharp,
-    /// Frosted a little; behind the pictures of the open desktop.
     Clear,
-    /// Only colours and light, behind everything.
     Soft,
 }
+
 impl Art {
-    /// `None` when it is not whole.
     pub fn new(data: Box<dyn AsRef<[u8]>>) -> Option<Art> {
         let all: &[u8] = (*data).as_ref();
-        let (mut at, mut next) = ([(0, 0, 0); 3], 0);
-        for a in &mut at {
-            let (w, h) = <(u32, u32)>::get(&mut all.get(next..)?).ok()?;
-            *a = (w, h, next + 8);
-            next = [w, h].iter().all(|n| (1..=4096).contains(n)).then(|| next + 8 + (w * h * 4) as usize)?;
+        let tiled = all.starts_with(ART_FORMAT);
+        let mut rest = all.strip_prefix(ART_FORMAT).unwrap_or(all);
+        let mut planes = <[Plane; 3]>::default();
+        for (i, p) in planes.iter_mut().enumerate() {
+            let (w, h) = <(u32, u32)>::get(&mut rest).ok()?;
+            if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
+                return None;
+            }
+            let step = if tiled && i == 0 { BAND } else { w };
+            (p.w, p.h, p.step) = (w, h, step);
+            for x in (0..w).step_by(step as usize) {
+                let bytes = step.min(w - x) * h * 4;
+                let n = if tiled { u32::get(&mut rest).ok()? } else { bytes };
+                if n == 0 || (n != bytes && n > bytes / 2) {
+                    return None;
+                }
+                let start = all.len() - rest.len();
+                rest = rest.get(n as usize..)?;
+                p.bands.push(start..all.len() - rest.len());
+            }
         }
-        (next == all.len()).then_some(Art { data, at })
+        rest.is_empty().then_some(Art { data, planes })
     }
     pub fn open(id: u64) -> Option<Art> {
         let art = Art::new(Box::new(image::Mapped::open(&art_file(id)).ok()?));
@@ -142,11 +168,75 @@ impl Art {
         }
         art
     }
-    /// Width, height and premultiplied BGRA.
-    pub fn picture(&self, l: Look) -> (u32, u32, &[u8]) {
-        let (w, h, at) = self.at[l as usize];
-        (w, h, &(*self.data).as_ref()[at..][..(w * h * 4) as usize])
+
+    pub fn size(&self, look: Look) -> (u32, u32) {
+        let p = &self.planes[look as usize];
+        (p.w, p.h)
     }
+
+    /// Return the row stride in pixels and a view starting at the crop.
+    /// A single band can be uploaded directly, including legacy cache files.
+    pub fn crop(&self, look: Look, [x, y, right, bottom]: [u32; 4]) -> Option<(u32, std::borrow::Cow<'_, [u8]>)> {
+        use std::borrow::Cow;
+        let p = &self.planes[look as usize];
+        if x >= right || y >= bottom || right > p.w || bottom > p.h {
+            return None;
+        }
+        let (first, last) = (x / p.step, (right - 1) / p.step);
+        let stride = (right - x) as usize * 4;
+        let mut out = Vec::new();
+        for i in first..=last {
+            let left = i * p.step;
+            let width = p.step.min(p.w - left);
+            let data = &(*self.data).as_ref()[p.bands[i as usize].clone()];
+            let len = (width * p.h * 4) as usize;
+            let offset = ((y * width + x.saturating_sub(left)) * 4) as usize;
+            if first == last && data.len() == len {
+                return Some((width, Cow::Borrowed(&data[offset..])));
+            }
+            let pixels = if data.len() == len { Cow::Borrowed(data) } else { Cow::Owned(smooth_compose::unpack_checked(data, len)?) };
+            if first == last {
+                let mut owned = pixels.into_owned();
+                owned.drain(..offset);
+                return Some((width, Cow::Owned(owned)));
+            }
+            if out.is_empty() {
+                out.resize(stride * (bottom - y) as usize, 0);
+            }
+            let pos = left.saturating_sub(x) as usize * 4;
+            let n = ((left + width).min(right) - left.max(x)) as usize * 4;
+            for (src, dst) in pixels[offset..].chunks(width as usize * 4).zip(out.chunks_exact_mut(stride)) {
+                dst[pos..pos + n].copy_from_slice(&src[..n]);
+            }
+        }
+        Some((right - x, Cow::Owned(out)))
+    }
+}
+
+fn write_art(out: &mut dyn Write, art: &(Pixels, Pixels, Pixels)) -> io::Result<()> {
+    out.write_all(ART_FORMAT)?;
+    let mut buf = Vec::new();
+    for (p, step) in [(&art.0, BAND), (&art.1, art.1.w), (&art.2, art.2.w)] {
+        check((1..=4096).contains(&p.w) && (1..=4096).contains(&p.h) && p.bgra.len() == (p.w * p.h * 4) as usize)?;
+        (p.w, p.h).put(out)?;
+        for x in (0..p.w).step_by(step as usize) {
+            let width = step.min(p.w - x);
+            let raw = if width == p.w {
+                &p.bgra[..]
+            } else {
+                buf.clear();
+                for row in p.bgra.chunks_exact(p.w as usize * 4) {
+                    buf.extend_from_slice(&row[x as usize * 4..(x + width) as usize * 4]);
+                }
+                &buf[..]
+            };
+            let small = (raw.len() >= 4096).then(|| smooth_compose::pack_pixels(raw)).flatten().filter(|b| b.len() <= raw.len() / 2);
+            let bytes = small.as_deref().unwrap_or(raw);
+            (bytes.len() as u32).put(out)?;
+            out.write_all(bytes)?;
+        }
+    }
+    Ok(())
 }
 
 fn folder() -> PathBuf {
@@ -158,14 +248,15 @@ pub fn art_file(id: u64) -> PathBuf {
 /// What such a file holds.
 pub fn pack(art: &(Pixels, Pixels, Pixels)) -> Vec<u8> {
     let mut b = vec![];
-    let _ = art.put(&mut b);
+    write_art(&mut b, art).expect("valid desktop pictures");
     b
 }
 fn keep(id: u64, art: &(Pixels, Pixels, Pixels)) -> io::Result<()> {
     std::fs::create_dir_all(folder())?;
     // Under its own name only when it is whole.
     let part = art_file(id).with_extension(std::process::id().to_string());
-    let done = std::fs::write(&part, pack(art)).and_then(|_| std::fs::rename(&part, art_file(id)));
+    // Finish and close the staging file before publishing it.
+    let done = std::fs::File::create(&part).and_then(|mut file| write_art(&mut file, art)).and_then(|_| std::fs::rename(&part, art_file(id)));
     if done.is_err() {
         let _ = std::fs::remove_file(&part);
     }

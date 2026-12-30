@@ -159,6 +159,8 @@ pub struct Overlay {
     lens: Lens,
     thumbs: Thumbs,
     stack: Option<Stack>,
+    /// Hold the last live pictures while Windows removes the cover.
+    landing_frame: Option<(std::thread::JoinHandle<()>, Instant)>,
     rack: Option<crate::rack::Rack>,
     pub ready: Option<crate::rack::Rack>,
     /// Painted during the tap interval, outside the visual tree, hit testing and live pictures.
@@ -192,6 +194,7 @@ pub struct Overlay {
     pub side: Side,
     pub button: Option<Button>,
     pub button_hot: bool,
+    pub button_lift: f32,
     /// Its button brought the bar back and has not sent it away since, not even while nothing covered it.
     pub called: bool,
     pub game: bool,
@@ -282,7 +285,9 @@ impl Overlay {
     }
     pub fn carry_tab(&mut self, st: &State, motion: Motion, x: f32, y: f32, over: Over) -> Result<()> {
         let k = self.scale;
-        let Some(t) = &mut self.tab else { return Ok(()) };
+        let Some(t) = &mut self.tab else {
+            return Ok(());
+        };
         let (px, py) = (((x - GRIP.0) * k).round(), ((y - GRIP.1) * k).round());
         t.visual.SetOffset(windows_numerics::Vector3 { X: px, Y: py, Z: 0.0 })?;
         if !motion.reduced {
@@ -309,7 +314,9 @@ impl Overlay {
     /// It shrinks into the desktop it goes to, or back to where it came from.
     pub fn land_tab(&mut self, motion: Motion, to: Option<(f32, f32)>) -> Result<()> {
         let k = self.scale;
-        let Some(t) = &mut self.tab else { return Ok(()) };
+        let Some(t) = &mut self.tab else {
+            return Ok(());
+        };
         let (x, y) = to.unwrap_or(t.from);
         let time = motion.content_in();
         smooth_compose::glass::go(&t.card.visual, h!("RotationAngle"), None, 0., motion.feedback(), Duration::ZERO)?;
@@ -357,6 +364,7 @@ impl Overlay {
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
             stack: None,
+            landing_frame: None,
             rack: None,
             ready: None,
             staged_switcher: None,
@@ -382,6 +390,7 @@ impl Overlay {
             side: Side::Here,
             button: None,
             button_hot: false,
+            button_lift: 0.0,
             called: false,
             game: false,
             handle: None,
@@ -473,7 +482,9 @@ impl Overlay {
             self.ready = crate::rack::Rack::prepare(&cx).ok();
             if let Some(rack) = &mut self.ready {
                 let size = (self.m.w as f32, self.m.h as f32);
-                rack.controls = Surface::blank(&cx, &self.style, size, &What::Switcher, rack.layout.sheet, (0.5, 0.5)).ok().map(Box::new);
+                // A changed list, icon or title forces a repaint in reopen_fold.
+                let build = if st.switch_mode == SwitchMode::WinTab && st.desktops.here() && !st.switch.is_empty() && st.draft(Field::Filter).is_empty() { Surface::new } else { Surface::blank };
+                rack.controls = build(&cx, &self.style, size, &What::Switcher, rack.layout.sheet, (0.5, 0.5)).ok().map(Box::new);
             }
         }
     }
@@ -694,7 +705,8 @@ impl Overlay {
                         };
                         let s = if let Some(mut s) = prepared {
                             s.page.clear_highlights();
-                            s.update(&cx, &p.what, r, if win_tab { views::topic::ALL } else { dirty }, None)?;
+                            let update = if win_tab { s.page.reopen_fold(st, motion, dirty) } else { dirty };
+                            s.update(&cx, &p.what, r, update, None)?;
                             *s
                         } else {
                             Surface::new(&cx, &self.style, size, &p.what, r, anchor)?
@@ -751,7 +763,7 @@ impl Overlay {
             if (entering || turning) && !recalled {
                 let s = self.sheet.as_ref().unwrap();
                 if !motion.reduced {
-                    smooth_compose::glass::fade(&s.glass.root, Some(0.), 1., Duration::from_millis(if turning { 115 } else { 150 }), Duration::from_millis(if turning { 12 } else { 25 }))?;
+                    crate::rack::glide(&s.glass.root, h!("Opacity"), Some(0.), 1., Duration::from_millis(if turning { 86 } else { 112 }), Duration::from_millis(if turning { 36 } else { 20 }))?;
                     s.page.land(st, self.scale, turning)?;
                 } else if turning {
                     smooth_compose::glass::fade(&s.glass.root, Some(0.), 1., Duration::from_millis(65), Duration::ZERO)?;
@@ -769,6 +781,15 @@ impl Overlay {
                 }
             }
         }
+        if dirty & views::topic::BUTTON != 0 {
+            self.button_lift = if self.button == Some(Button::Up) && st.cfg.bar.edge == Edge::Bottom && !st.cfg.general.media_keys && st.switch_mode != SwitchMode::WinTab {
+                let r = button::target(st, self.ctx, Button::Up);
+                let screen_x = self.m.x + (r.cx() * self.scale) as i32;
+                flyout_lift(r, |y| smooth_platform::wins::flyout_at(screen_x, self.m.y + (y * self.scale) as i32))
+            } else {
+                0.0
+            };
+        }
         self.button_view(st, motion)?;
         self.mask(st);
         Ok(())
@@ -776,6 +797,12 @@ impl Overlay {
 
     fn forget_aside(&mut self) {
         self.leaving.extend(self.aside.drain(..).map(|(s, c, _)| (s, Some(c))));
+    }
+
+    // Share the same available height between the arrow, input region and click test.
+    fn button_ctx(&self, b: Button) -> Ctx {
+        let lift = if b == Button::Up { self.button_lift } else { 0.0 };
+        Ctx { h: self.ctx.h - lift, ..self.ctx }
     }
 
     fn button_view(&mut self, st: &State, motion: Motion) -> Result<()> {
@@ -788,9 +815,10 @@ impl Overlay {
             self.bars.Children()?.InsertAtBottom(&h.glass.root)?;
             self.handle = Some(h);
         }
+        let ctx = self.button_ctx(b);
         if let Some(h) = &mut self.handle {
             let was = h.out();
-            h.move_to(st, self.ctx, self.scale, motion, b, self.button_hot)?;
+            h.move_to(st, ctx, self.scale, motion, b, self.button_hot)?;
             if self.side == Side::Gone {
                 if out && (!was || self.hide_at.is_some()) {
                     self.wake();
@@ -809,7 +837,7 @@ impl Overlay {
         rect(self.m.x as f32 + (self.m.w as f32 - w) / 2.0, self.m.y as f32 + y, w, h)
     }
     pub fn button_box(&self, st: &State) -> Option<Rect> {
-        self.button.filter(|b| matches!(b, Button::Armed | Button::Up)).map(|b| px(button::target(st, self.ctx, b), self.scale))
+        self.button.filter(|b| matches!(b, Button::Armed | Button::Up)).map(|b| px(button::target(st, self.button_ctx(b), b), self.scale))
     }
 
     /// Whether notifications are to be seen here.
@@ -935,6 +963,10 @@ impl Overlay {
     /// Keep the input surface at its final size. Only the desktop and live pictures
     /// outlive dismissal, until the selected window has come forward underneath.
     fn layers(&mut self, st: &State, motion: Motion, active: bool, entering: bool, turning: bool, up: Option<(Rect, f32)>) -> Result<bool> {
+        // The last return hid the cover and a worker is waiting for that frame.
+        // A new opening can replace the old pictures in one commit, without
+        // reversing a finished flight or waiting a second time on the UI thread.
+        let reopening = active && self.landing_frame.is_some();
         let landing = self.landing.take();
         let chosen = if let Some(DesktopLanding::Window(h)) = landing { Some(h) } else { None };
         // A turn and a close can arrive together. Only fly home from the page actually drawn.
@@ -951,7 +983,7 @@ impl Overlay {
                 })
                 .collect::<Vec<_>>()
         };
-        if let Some(stack) = &mut self.stack {
+        if let Some(stack) = self.stack.as_mut().filter(|_| !reopening) {
             let result = if active && turning {
                 stack.turn(&mut self.thumbs, order(), up)
             } else if active {
@@ -974,24 +1006,36 @@ impl Overlay {
                 self.end_layers();
                 return Ok(false);
             }
-        } else if entering && self.veil.is_none() {
+        } else if reopening || entering && self.veil.is_none() {
             // A filter may already have arrived with the opening key. Even windows
             // without a matching tile are still part of the initial desktop.
             let order = order();
             if order.is_empty() && st.desktops.list.len() <= 1 {
+                if reopening {
+                    self.end_layers();
+                }
                 return Ok(false);
             }
             let screen = Screen { x: self.m.x, y: self.m.y, width: self.m.w, height: self.m.h, scale: self.scale };
             // Prepare the desktop out of sight. Reveal it only once every sheet
             // is ready, so failure leaves the ordinary switcher and desktop intact.
             let all = rect(0., 0., screen.width as f32, screen.height as f32);
-            let Some(veil) = self.prepare_veil(&[], all, 0.0) else { return Ok(false) };
-            let Ok(stack) = Stack::open(&mut self.thumbs, screen, order, up, crate::ui::SHOT * self.scale) else {
-                drop(veil.0);
-                win::destroy(veil.1);
-                let _ = self.thumbs.restore_tree();
+            let Some(veil) = self.veil.take().or_else(|| self.prepare_veil(&[], all, 0.0)) else {
                 return Ok(false);
             };
+            let Ok(stack) = Stack::open(&mut self.thumbs, screen, order, up, crate::ui::SHOT * self.scale) else {
+                if reopening {
+                    self.veil = Some(veil);
+                    self.end_layers();
+                } else {
+                    drop(veil.0);
+                    win::destroy(veil.1);
+                    let _ = self.thumbs.restore_tree();
+                }
+                return Ok(false);
+            };
+            // The worker only waits for DWM. It owns no windows or visuals.
+            self.landing_frame = None;
             self.present_veil(veil);
             self.stack = Some(stack);
         }
@@ -1003,7 +1047,9 @@ impl Overlay {
 
     /// Submit the return before handing keyboard focus back to a potentially busy app.
     pub fn return_here(&mut self, at: usize) {
-        let Some(rack) = self.rack.as_mut().filter(|r| r.layout.open == at && r.closing.is_none()) else { return };
+        let Some(rack) = self.rack.as_mut().filter(|r| r.layout.open == at && r.closing.is_none()) else {
+            return;
+        };
         let _ = rack.close(self.scale, true, Duration::ZERO, Duration::from_secs_f32(smooth_motion::lift::CLOSE));
         if let Some(stack) = self.stack.as_mut().filter(|s| !s.returning()) {
             if stack.cancel(&mut self.thumbs).is_err() {
@@ -1035,12 +1081,16 @@ impl Overlay {
     }
 
     fn finish_layers(&mut self, discarded_tiles: bool) {
+        let pending = self.landing_frame.take();
         if self.stack.is_some() {
             // The cover goes first, and is gone from the screen before the pictures over it are.
             // The other way round the bare desktop flashes up between them and the real windows.
             if let Some((v, win)) = self.veil.take() {
-                win::visible(win, false);
-                if !discarded_tiles {
+                if pending.is_none() {
+                    win::visible(win, false);
+                }
+                // An interruption before the worker finishes still needs the original ordering.
+                if !discarded_tiles && pending.as_ref().is_none_or(|(job, until)| !job.is_finished() && Instant::now() < *until) {
                     smooth_platform::util::next_frame();
                 }
                 drop(v);
@@ -1174,6 +1224,10 @@ impl Overlay {
         // An open panel covers its neighbours.
         let bar = |rest| self.bar.iter().filter(move |b| self.side.shows(b.0) && matches!(b.1.what, What::Island(_)) == rest).map(|(i, f)| (Slot::Bar(*i), f));
         floating.chain(bar(false)).chain(bar(true)).find_map(|(s, f)| {
+            // The pill's extended edge target must not take a click meant for the arrow.
+            if s == Slot::Bar(Island::Pill) && self.button == Some(Button::Armed) && button::target(st, self.ctx, Button::Armed).contains(x, y) {
+                return None;
+            }
             let below = || matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)).filter(|e| e.contains(x, y)).map(|_| (x - f.rect.x, f.rect.h / 2.0));
             let (lx, ly) = f.local(x, y).or_else(below)?;
             Some((s, f.page.hit(lx, ly)))
@@ -1219,7 +1273,13 @@ impl Overlay {
         let x = from.unwrap_or(self.ctx.w / 2.0);
         let dy = if st.cfg.bar.edge == Edge::Bottom { 76.0 } else { -76.0 } * self.scale;
         // The pill alone comes out from below itself.
-        let far = |r: Rect| if self.alone { 0.0 } else { (r.x - x).max(x - r.right()).max(0.0) };
+        let far = |r: Rect| {
+            if self.alone {
+                0.0
+            } else {
+                (r.x - x).max(x - r.right()).max(0.0)
+            }
+        };
         let list: Vec<_> = self.bar.iter().filter_map(|(i, s)| Some((*i, s, &self.carriers.iter().find(|c| c.0 == *i)?.1, which(*i)?))).collect();
         let (first, last) = list.iter().map(|l| far(l.1.rect)).fold((f32::MAX, 0.0f32), |a, f| (a.0.min(f), a.1.max(f)));
         let mut longest = Duration::ZERO;
@@ -1297,7 +1357,9 @@ impl Overlay {
     }
     /// An island rises to meet the pointer.
     pub fn lift(&self, st: &State, i: Island, up: bool, motion: Motion) {
-        let Some(s) = self.surface(Slot::Bar(i)).filter(|s| !matches!(i, Island::Apps | Island::Desktop) && (!up || matches!(s.what, What::Island(_)))) else { return };
+        let Some(s) = self.surface(Slot::Bar(i)).filter(|s| !matches!(i, Island::Apps | Island::Desktop) && (!up || matches!(s.what, What::Island(_)))) else {
+            return;
+        };
         let dy = if st.cfg.bar.edge == Edge::Bottom { -3.0 } else { 3.0 } * self.scale;
         let _ = s.glass.lift(if up && !motion.reduced { dy.round() } else { 0.0 }, motion.follow());
     }
@@ -1336,7 +1398,9 @@ impl Overlay {
         self.fading_drags.push((v.root, Instant::now() + time));
     }
     pub fn end_flight(&mut self) -> bool {
-        let Some(v) = self.shot_flight.take() else { return false };
+        let Some(v) = self.shot_flight.take() else {
+            return false;
+        };
         let _ = self.panels.Children().and_then(|c| c.Remove(&v));
         true
     }
@@ -1428,10 +1492,34 @@ impl Overlay {
             }
         }
         if let Some(stack) = &mut self.stack {
-            match stack.tick(&mut self.thumbs, now) {
-                Ok(Some(t)) => soon(Some(t)),
-                Ok(None) if !stack.returning() => {}
-                _ => {
+            let finished = if self.landing_frame.is_some() {
+                true
+            } else {
+                match stack.tick(&mut self.thumbs, now) {
+                    Ok(Some(t)) => {
+                        soon(Some(t));
+                        false
+                    }
+                    Ok(None) if !stack.returning() => false,
+                    Ok(None) => {
+                        if let Some((_, win)) = &self.veil {
+                            win::visible(*win, false);
+                            self.landing_frame = std::thread::Builder::new()
+                                .name("landing".into())
+                                .stack_size(256 * 1024)
+                                .spawn(smooth_platform::util::next_frame)
+                                .ok()
+                                .map(|job| (job, now + Duration::from_millis(250)));
+                        }
+                        true
+                    }
+                    Err(_) => true,
+                }
+            };
+            if finished {
+                if let Some(t) = landing_retry(self.landing_frame.as_ref(), now) {
+                    soon(Some(t));
+                } else {
                     self.end_layers();
                     let list = self.wanted_pictures();
                     self.thumbs.show(&list, self.corners());
@@ -1528,6 +1616,15 @@ impl Overlay {
     }
 }
 
+// A flyout may include a transparent border. Stop at the first free row above
+// it, with room for the entire button. Ignore overlays that cover the screen.
+fn flyout_lift(r: Rect, blocked: impl Fn(f32) -> bool) -> f32 {
+    if !blocked(r.cy()) && !blocked(r.y) && !blocked(r.bottom() - 1.0) {
+        return 0.0;
+    }
+    (1..=10).map(|n| n as f32 * 16.0).find(|dy| r.y > *dy && !blocked(r.bottom() + 4.0 - dy)).unwrap_or_default()
+}
+
 impl Drop for Overlay {
     fn drop(&mut self) {
         self.end_layers();
@@ -1540,6 +1637,11 @@ impl Drop for Overlay {
         win::destroy(self.input);
         win::destroy(self.show);
     }
+}
+
+fn landing_retry(frame: Option<&(std::thread::JoinHandle<()>, Instant)>, now: Instant) -> Option<Instant> {
+    let (worker, limit) = frame?;
+    (now < *limit && !worker.is_finished()).then(|| (now + Duration::from_millis(8)).min(*limit))
 }
 
 fn alt_tab_fade(motion: Motion) -> Duration {
@@ -1557,6 +1659,127 @@ fn picture_delay(motion: Motion, mode: SwitchMode, sheet: Option<&What>) -> Dura
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landing_wait_is_bounded_and_ends_without_an_idle_timer() {
+        let now = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let limit = now + Duration::from_millis(250);
+        let frame = (
+            std::thread::spawn(move || {
+                let _ = rx.recv();
+            }),
+            limit,
+        );
+        assert_eq!(landing_retry(None, now), None);
+        assert_eq!(landing_retry(Some(&frame), now), Some(now + Duration::from_millis(8)));
+        assert_eq!(landing_retry(Some(&frame), limit), None);
+        tx.send(()).unwrap();
+        frame.0.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "uses the Windows compositor on an interactive desktop"]
+    fn reopen_during_landing_replaces_the_flight_without_another_wait() -> Result<()> {
+        use windows::Win32::System::WinRT::*;
+        let _queue = unsafe {
+            RoInitialize(RO_INIT_SINGLETHREADED)?;
+            CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+        };
+        win::UNSEEN.set(true);
+        win::register()?;
+        let gfx = Gfx::new()?;
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.main = 1;
+        st.monitor = 1;
+        for id in [1, 2] {
+            st.desktops.list.push(smooth_platform::desktops::Desktop { id, ..Default::default() });
+            st.desktops.art.push(0);
+        }
+        let m = Monitor { id: 1, x: 0, y: 0, w: 1920, h: 1200, scale: 1.25, name: String::new(), primary: true };
+        let mut o = Overlay::new(&gfx, &st, &m)?;
+        let motion = Motion::default();
+        let open = Shown { panel: Some(Panel { what: What::Switcher, monitor: 1, from: rect(900., 1000., 60., 44.) }), ..Default::default() };
+        st.switch_mode = SwitchMode::WinTab;
+        o.refresh(&st, motion, &open, views::topic::ALL)?;
+        let cover = o.veil.as_ref().unwrap().1;
+        st.switch_mode = SwitchMode::Idle;
+        o.refresh(&st, motion, &Shown::default(), views::topic::VIEW)?;
+        assert!(o.stack.as_ref().unwrap().returning());
+        // Hold the worker at the exact point after the cover went away.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let now = Instant::now() + Duration::from_secs(1);
+        win::visible(cover, false);
+        o.landing_frame = Some((
+            std::thread::spawn(move || {
+                let _ = rx.recv();
+            }),
+            now + Duration::from_millis(250),
+        ));
+        o.tick(now);
+        assert!(o.landing_frame.is_some());
+        st.switch_mode = SwitchMode::WinTab;
+        o.refresh(&st, motion, &open, views::topic::VIEW)?;
+        tx.send(()).unwrap();
+        assert!(o.landing_frame.is_none());
+        assert_eq!(o.veil.as_ref().unwrap().1, cover);
+        assert!(!o.stack.as_ref().unwrap().returning());
+        assert!(o.spare_veil.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn native_volume_flyout_leaves_a_clickable_arrow() {
+        let r = rect(730.0, 880.0, 140.0, 14.0);
+        assert_eq!(flyout_lift(r, |_| false), 0.0);
+        for top in [824.0, 870.0, 882.0, 892.0] {
+            let dy = flyout_lift(r, |y| y >= top && y < 920.0);
+            assert!(r.bottom() - dy < top);
+        }
+        assert_eq!(flyout_lift(r, |_| true), 0.0);
+    }
+
+    #[test]
+    #[ignore = "uses the Windows compositor on an interactive desktop"]
+    fn volume_does_not_take_the_edge_arrow() -> Result<()> {
+        use windows::Win32::System::WinRT::*;
+        let _queue = unsafe {
+            RoInitialize(RO_INIT_SINGLETHREADED)?;
+            CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+        };
+        win::UNSEEN.set(true);
+        win::register()?;
+        let gfx = Gfx::new()?;
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.cfg.bar.hide = Hide::Button;
+        st.main = 1;
+        st.monitor = 1;
+        let motion = Motion::default();
+        for edge in [Edge::Bottom, Edge::Top] {
+            st.cfg.bar.edge = edge;
+            for scale in [1.0, 1.25, 1.5] {
+                let m = Monitor { id: 1, x: 0, y: 0, w: 1920, h: 1200, scale, name: String::new(), primary: true };
+                let mut o = Overlay::new(&gfx, &st, &m)?;
+                o.restyle(&st, motion, false, None)?;
+                st.volume_until = Some(Instant::now() + Duration::from_secs(5));
+                o.step_aside(&st, motion, Side::Pill, None);
+                o.button = Some(Button::Armed);
+                o.refresh(&st, motion, &Shown::default(), views::topic::ALL)?;
+                let x = m.w / 2;
+                let y = if edge == Edge::Bottom { m.h - 1 } else { 0 };
+                assert!(o.button_box(&st).unwrap().contains(x as f32, y as f32));
+                let (cx, cy) = o.point(x, y);
+                assert!(o.hit(&st, cx, cy).is_none(), "edge click routed to the volume pill at {edge:?}, scale {scale}");
+                let r = o.island(Island::Pill).unwrap();
+                assert!(matches!(o.hit(&st, r.cx(), r.cy()), Some((Slot::Bar(Island::Pill), _))));
+                o.button = Some(Button::Away);
+                assert!(matches!(o.hit(&st, cx, cy), Some((Slot::Bar(Island::Pill), _))));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn alt_tab_finishes_within_the_previous_hold_time() {

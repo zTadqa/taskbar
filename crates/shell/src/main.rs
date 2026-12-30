@@ -68,6 +68,10 @@ fn main() {
     }
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
+    let logon = (first == "--logon").then(Instant::now);
+    if logon.is_some() {
+        util::go_first();
+    }
     if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version") {
         // A program without a console can still write to the one it was started from.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
@@ -82,10 +86,12 @@ fn main() {
     if first == "--helper" {
         helper::serve();
     }
-    smooth_core::i18n::set_polish(util::system_look().polish);
+    if !matches!(first, "--guard" | "--watch" | "--logon") {
+        smooth_core::i18n::set_polish(util::system_look().polish);
+    }
     match first {
         "" if install::opened_as_setup() => end(install::setup()),
-        "" | "--try" => run(first == "--try"),
+        "" | "--try" | "--logon" => run(first == "--try", logon),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
                 eprintln!("{e}");
@@ -116,9 +122,12 @@ fn main() {
     }
 }
 
-fn run(trial: bool) {
+fn run(trial: bool, logon: Option<Instant>) {
     let since = Instant::now();
     while !guard::alone() {
+        if logon.is_some() {
+            return;
+        }
         // The other copy may be about to end. Then this one takes its place.
         match win::call(win::Call::Show) {
             Some(pid) if !guard::ended(pid, Duration::from_millis(1500)) => return,
@@ -128,8 +137,8 @@ fn run(trial: bool) {
     }
     let var = |k: &str| std::env::var(k).ok();
     let screens = var("SMOOTH_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
-    let how = app::Run { trial, hands_off: var("SMOOTH_TEST").is_some(), screens };
-    if !trial {
+    let how = app::Run { trial, logon, hands_off: var("SMOOTH_TEST").is_some(), screens };
+    if !trial && logon.is_none() {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
         guard::start();

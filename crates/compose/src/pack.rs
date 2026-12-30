@@ -15,14 +15,19 @@ pub fn pack(px: &[u8]) -> Option<Box<[u8]>> {
 }
 /// The `n` bytes that were packed.
 pub fn unpack(packed: &[u8], n: usize) -> Vec<u8> {
-    let (mut h, mut out) = (DECOMPRESSOR_HANDLE::default(), vec![0; n]);
+    unpack_checked(packed, n).unwrap_or_else(|| vec![0; n])
+}
+
+/// Cache files may be incomplete. Only draw a fully decoded band.
+pub fn unpack_checked(packed: &[u8], n: usize) -> Option<Vec<u8>> {
+    let (mut h, mut out, mut size) = (DECOMPRESSOR_HANDLE::default(), vec![0; n], 0);
     unsafe {
-        if CreateDecompressor(COMPRESS_ALGORITHM_XPRESS, None, &mut h).is_ok() {
-            let _ = Decompress(h, Some(packed.as_ptr() as _), packed.len(), Some(out.as_mut_ptr() as _), n, None);
-            let _ = CloseDecompressor(h);
-        }
+        CreateDecompressor(COMPRESS_ALGORITHM_XPRESS, None, &mut h).ok()?;
+        let done = Decompress(h, Some(packed.as_ptr() as _), packed.len(), Some(out.as_mut_ptr() as _), n, Some(&mut size));
+        let _ = CloseDecompressor(h);
+        done.ok()?;
     }
-    out
+    (size == n).then_some(out)
 }
 
 #[test]

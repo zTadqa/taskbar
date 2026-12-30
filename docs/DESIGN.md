@@ -235,8 +235,10 @@ The rest of the desktops fold out beside the sheet. Each hinge starts where the 
 25 and 40 degrees from the front, seen from 2400 units away (`core/fold.rs`). Pointing opens a fold a little.
 The sheet, its neighbours and the plus button all fit beside the bar, even when the bar is hidden.
 
-Clicking a neighbour, Ctrl+Left or Right and Page Up or Down turn the page. The windows rise in order over
-165 ms, starting 8 ms apart. Typing matches the start of each word across desktops. A fold shows the number
+Clicking a neighbour, Ctrl+Left or Right and Page Up or Down turn the page in 280 ms. A click on the current
+desktop unfolds it in 240 ms. A turn starts and ends at rest. Reversals inherit the current velocity and
+brake for up to 20 ms. The first window rises 12 units with its caption starting 54 ms into the turn.
+The rise lasts 190 ms. Each subsequent window adds 6 ms of delay, capped at 90 ms. Typing matches the start of each word across desktops. A fold shows the number
 of matches or goes dim. If the open sheet has none, Enter takes you to the first desktop that does.
 
 A worker reads Explorer's desktop IDs and ignores names and pictures left behind by deleted desktops. A sharp and

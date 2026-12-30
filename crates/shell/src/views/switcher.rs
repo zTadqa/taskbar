@@ -39,11 +39,11 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
 }
 
 pub fn draw(ui: &mut Ui) {
-    paint(ui, false);
+    paint(ui, false, None, 0.);
 }
 
 /// The live page can hide any one tile, so keep its unselected ink too.
-pub fn paint(ui: &mut Ui, background: bool) {
+pub fn paint(ui: &mut Ui, background: bool, prepared: Option<SwitchGrid>, gap: f32) {
     let (st, c) = (ui.st, ui.c);
     let folded = st.switch_mode == SwitchMode::WinTab;
     let mut a = if folded { ui.p.area() } else { ui.p.area().inset(PAD, PAD) };
@@ -58,7 +58,7 @@ pub fn paint(ui: &mut Ui, background: bool) {
     if !folded && st.switch.is_empty() {
         return ui.empty(a, g::WINDOW, tr("No windows"), if filter(st) == 0.0 { "" } else { tr("Nothing matches") });
     }
-    let grid = grid(st, ui.ctx);
+    let grid = prepared.unwrap_or_else(|| grid(st, ui.ctx));
     let mut close = None;
     for (i, (hwnd, r)) in st.switch.iter().zip(grid.tiles).enumerate() {
         let on = i == st.selected;
@@ -97,6 +97,11 @@ pub fn paint(ui: &mut Ui, background: bool) {
                 continue;
             }
         }
+        // Pack only the pixels. Clicks, live thumbnails, and the selected
+        // window above this layer all keep their original coordinates.
+        let r = r.offset(0., -gap);
+        let card = card.offset(0., -gap);
+        let mut t = t.offset(0., -gap);
         let on = on && !background;
         let hue = st.icon(id).and_then(|b| b.accent()).unwrap_or_else(|| c.text.mix(c.solid, 0.35));
         let edge = hue.mix(
@@ -140,7 +145,7 @@ pub fn paint(ui: &mut Ui, background: bool) {
         }
     }
     if folded && !ui.aloft {
-        super::fold::controls(ui);
+        super::fold::controls(ui, gap);
     }
     // Last on both layers so moving the choice keeps all the spot numbers.
     if let Some((r, button, win)) = close {

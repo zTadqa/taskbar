@@ -40,4 +40,6 @@ that answer to the person.
 
 ## Asked to change the code
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/DESIGN.md](docs/DESIGN.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md), [docs/DESIGN.md](docs/DESIGN.md) and [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+Before shipping changes, compare the candidate against a trusted release with `pwsh -File tools/perf.ps1 -Before <baseline.exe> -After <candidate.exe>`.
+Keep the raw logs outside Git. Report failures, skipped checks and real-screen limits. Never change the baseline or thresholds to pass a run.

@@ -39,7 +39,7 @@ fn ink(dark: bool) -> (Color, Color) {
     }
 }
 
-pub fn controls(ui: &mut Ui) {
+pub fn controls(ui: &mut Ui, gap: f32) {
     let (st, a) = (ui.st, ui.p.area());
     let d = &st.desktops;
     let f = layout(st, ui.ctx, false);
@@ -93,7 +93,7 @@ pub fn controls(ui: &mut Ui) {
         } else {
             tr("No matches on any desktop")
         };
-        ui.center(label, a.offset(0., if next.is_some() { -26. } else { 0. }), 19., 500, text);
+        ui.center(label, a.offset(0., if next.is_some() { -26. } else { -gap }), 19., 500, text);
         if let Some(i) = next {
             button(ui, &f, a.center(a.w, 42.).offset(0., 26.), &format!("{} {}", tr("Show on"), d.name(i)), Act::NextHit(i));
         }
@@ -124,9 +124,15 @@ fn button(ui: &mut Ui, f: &Fold, area: Rect, label: &str, action: Act) {
 
 /// The wallpaper of a desktop at `to`, as far as `a` shows it. `false` if there is none yet.
 fn picture(p: &Painter, st: &State, index: usize, look: Look, to: Rect, a: Rect, radius: f32) -> bool {
-    if let Some(art) = st.desktops.image(index) {
-        p.image_part(art.picture(look), matches!(look, Look::Sharp), to, a, radius);
-    } else if let Some(b) = &st.wallpaper {
+    let sharp = matches!(look, Look::Sharp);
+    let mut drawn = false;
+    st.desktops.paint_image(index, sharp, |art| {
+        drawn = p.image_part(art.size(look), sharp, to, a, radius, |area| art.crop(look, area));
+    });
+    if drawn {
+        return true;
+    }
+    if let Some(b) = &st.wallpaper {
         p.rounded(a, radius, || p.image(b, to, 0., 1.));
     } else {
         return false;

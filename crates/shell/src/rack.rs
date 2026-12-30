@@ -38,6 +38,8 @@ pub struct Rack {
     faces: Vec<Face>,
     // Only while Win+Tab is open. Reversing a turn can reuse every wallpaper.
     previous: Option<(Fold, Vec<Face>)>,
+    // Only the two surfaces changing between a sheet and a leaf. No copies of their pixels.
+    blend: Option<(Instant, f32, Vec<SpriteVisual>)>,
     pub controls: Option<Box<crate::surface::Surface>>,
     pub layout: Fold,
     pub closing: Option<Instant>,
@@ -51,10 +53,22 @@ pub struct Rack {
     reduced: bool,
 }
 
+#[derive(PartialEq)]
+struct EmptyLabel {
+    name: String,
+    more: usize,
+    dark: bool,
+    polish: bool,
+    size: [f32; 3],
+}
+
 struct Face {
     index: usize,
     layer: Layer,
     label: Layer,
+    footer: Option<SpriteVisual>,
+    // Empty desktops have neither icons nor counts that can go stale.
+    empty_label: Option<EmptyLabel>,
     paths: [Curve; 5],
     since: Instant,
 }
@@ -66,13 +80,60 @@ fn pose(f: &Fold, i: usize) -> Option<[f32; 5]> {
     f.leaves.iter().find(|l| l.index == i).map(|l| [l.face.x, l.face.w, l.face.h, l.z, l.angle])
 }
 
+/// Match the rest-to-rest Hermite curve used by the live DWM pictures.
+pub(crate) fn glide(v: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, time: Duration, wait: Duration) -> Result<()> {
+    if time.is_zero() {
+        return smooth_compose::glass::put(v, name, to);
+    }
+    let v: CompositionObject = v.cast()?;
+    let c = v.Compositor()?;
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    if let Some(start) = from {
+        a.InsertKeyFrame(0., start)?;
+    }
+    let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 1. / 3., Y: 0. }, Vector2 { X: 2. / 3., Y: 1. })?;
+    a.InsertKeyFrameWithEasingFunction(1., to, &ease)?;
+    a.SetDuration(span(time))?;
+    if !wait.is_zero() {
+        a.SetDelayTime(span(wait))?;
+        a.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+    }
+    a.SetStopBehavior(AnimationStopBehavior::SetToFinalValue)?;
+    v.StartAnimation(name, &a)
+}
+
+fn label_gap(height: f32, n: usize, scale: f32, filtered: bool) -> (f32, f32) {
+    // The last header line ends at 106. A search can shade the entire face.
+    let header = (116. * scale).ceil();
+    let footer = if n == 0 { 0. } else { (60. + n.min(6) as f32 * 40.) * scale };
+    let gap = if filtered { 0. } else { (height * scale - header - footer).floor().max(0.) };
+    (header, gap)
+}
+
+#[test]
+fn compact_labels_preserve_the_bottom_icons_at_fractional_dpi() {
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        for n in [0, 1, 4, 7, 32] {
+            let (top, gap) = label_gap(806.4, n, scale, false);
+            assert!(gap > 0. && gap.fract() == 0.);
+            let used = 806.4 * scale - gap;
+            assert!(used >= top && used < top + 301. * scale);
+            if n > 0 {
+                assert!(used - top >= (51. + 30. + (n.min(6) - 1) as f32 * 40.) * scale);
+            }
+            assert_eq!(label_gap(806.4, n, scale, true).1, 0.);
+            assert_eq!(label_gap(100., n, scale, false).1, 0.);
+        }
+    }
+}
+
 impl Face {
     fn new(gfx: &Rc<Gfx>, index: usize, start: [f32; 5]) -> Result<Self> {
         let layer = gfx.layer()?;
         let label = gfx.layer()?;
         layer.visual.Children()?.InsertAtTop(&label.visual)?;
         layer.visual.SetRotationAxis(Vector3 { X: 0., Y: 1., Z: 0. })?;
-        Ok(Self { index, layer, label, paths: start.map(|v| Curve::travel((v, 0.), v, 0., 0.)), since: Instant::now() })
+        Ok(Self { index, layer, label, footer: None, empty_label: None, paths: start.map(|v| Curve::travel((v, 0.), v, 0., 0.)), since: Instant::now() })
     }
 
     fn paint(&self, cx: &Cx, f: &Fold, leaf: Option<Leaf>) -> Result<()> {
@@ -90,6 +151,42 @@ impl Face {
         Ok(())
     }
 
+    // Leave the transparent middle out of the backing texture. The footer still
+    // lands at its original physical pixel, independent of DPI and hover.
+    fn paint_label(&mut self, cx: &Cx, f: &Fold, mut leaf: Leaf) -> Result<()> {
+        let k = cx.scale;
+        let windows = cx.st.desk_windows(leaf.index).len();
+        let filtered = !cx.st.draft(crate::state::Field::Filter).is_empty();
+        let empty = (windows == 0 && !filtered).then(|| EmptyLabel {
+            name: cx.st.desktops.name(leaf.index),
+            more: leaf.more,
+            dark: cx.st.pal.dark,
+            polish: smooth_core::i18n::polish(),
+            size: [leaf.face.w, leaf.face.h, k],
+        });
+        if empty.is_some() && self.empty_label == empty && !self.label.stale() {
+            return Ok(());
+        }
+        self.empty_label = None;
+        let (header, gap) = label_gap(leaf.face.h, windows, k, filtered);
+        leaf.face.h -= gap / k;
+        let v = &self.label.visual;
+        if let Some(old) = self.footer.take() {
+            v.Children()?.Remove(&old)?;
+        }
+        self.label.paint(leaf.face.w, leaf.face.h, k, |p| fold::label(&Ui::new(p, cx.st, cx.ctx), f, leaf))?;
+        if gap > 0. && windows > 0 {
+            let size = v.Size()?;
+            let footer = smooth_compose::parts::slice(cx.gfx, &self.label, smooth_core::rect(0., header, size.X, size.Y - header))?;
+            footer.SetOffset(Vector3 { X: 0., Y: header + gap, Z: 0. })?;
+            v.SetSize(Vector2 { X: size.X, Y: header })?;
+            v.Children()?.InsertAtBottom(&footer)?;
+            self.footer = Some(footer);
+        }
+        self.empty_label = empty;
+        Ok(())
+    }
+
     fn aim(&mut self, target: [f32; 5], stage_height: f32, k: f32, time: f32, now: Instant) -> Result<()> {
         let elapsed = now.saturating_duration_since(self.since).as_secs_f32();
         let v = &self.layer.visual;
@@ -99,7 +196,8 @@ impl Face {
         let c = v.Compositor()?;
         // An animation only takes hold a frame later. Until then the face must be where it was,
         // at its new size too.
-        let now_at: [f32; 5] = std::array::from_fn(|i| self.paths[i].at(elapsed).0 * factors[i]);
+        let from = self.paths.each_ref().map(|path| path.at(elapsed));
+        let now_at: [f32; 5] = std::array::from_fn(|i| (if time > 0. { from[i].0 } else { target[i] }) * factors[i]);
         for name in names {
             v.StopAnimation(name)?;
         }
@@ -107,37 +205,28 @@ impl Face {
         v.SetScale(Vector3 { X: now_at[1], Y: now_at[2], Z: 1. })?;
         v.SetRotationAngle(now_at[4])?;
         for i in 0..5 {
-            let from = self.paths[i].at(elapsed);
+            let from = from[i];
             let to = target[i];
-            self.paths[i] = Curve::travel(from, to, 0., time);
-            let curve = &self.paths[i];
-            if from == (to, 0.) {
+            // Hover may alter just one hinge. Leave all other in-flight channels on schedule.
+            let path = &mut self.paths[i];
+            *path = if time > 0. && path.target == to && elapsed < path.end { path.retarget(elapsed, to) } else { Curve::travel(from, to, 0., time) };
+            if path.end <= 0. || from == (to, 0.) {
                 continue;
             }
             let a = c.CreateScalarKeyFrameAnimation()?;
-            if time > 0. && from.1 == 0. {
-                // Curve::travel starts at rest on this single cubic. Keep its samples for reversals.
-                let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.2, Y: 0.8 }, Vector2 { X: 0.2, Y: 1. })?;
-                a.InsertKeyFrame(0., from.0 * factors[i])?;
-                a.InsertKeyFrameWithEasingFunction(1., to * factors[i], &ease)?;
-            } else if time > 0. {
-                a.InsertKeyFrame(0., from.0 * factors[i])?;
-                // A cubic in time becomes a Bezier with equally spaced control points.
-                // This preserves the tangent we sample if the user reverses midway.
-                for (j, (t, [x, u, ..])) in curve.pieces.iter().enumerate() {
-                    let (end, y, v) = curve.pieces.get(j + 1).map_or((time, to, 0.), |(t, [x, v, ..])| (*t, *x, *v));
-                    if (y - x).abs() < 1e-5 {
-                        a.InsertKeyFrame(end / time, y * factors[i])?;
-                    } else {
-                        let q = (end - t) / (3. * (y - x));
-                        let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 1. / 3., Y: u * q }, Vector2 { X: 2. / 3., Y: 1. - v * q })?;
-                        a.InsertKeyFrameWithEasingFunction(end / time, y * factors[i], &ease)?;
-                    }
+            a.InsertKeyFrame(0., from.0 * factors[i])?;
+            // Use the actual polynomial sent to DWM, including the braking segment.
+            for (j, (t, [x, u, ..])) in path.pieces.iter().enumerate() {
+                let (end, y, v) = path.pieces.get(j + 1).map_or((path.end, to, 0.), |(t, [x, v, ..])| (*t, *x, *v));
+                if (y - x).abs() < 1e-5 {
+                    a.InsertKeyFrame(end / path.end, y * factors[i])?;
+                } else {
+                    let q = (end - t) / (3. * (y - x));
+                    let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 1. / 3., Y: u * q }, Vector2 { X: 2. / 3., Y: 1. - v * q })?;
+                    a.InsertKeyFrameWithEasingFunction(end / path.end, y * factors[i], &ease)?;
                 }
-            } else {
-                a.InsertKeyFrame(1., to * factors[i])?;
             }
-            a.SetDuration(span(Duration::from_secs_f32(time.max(0.001))))?;
+            a.SetDuration(span(Duration::from_secs_f32(path.end.max(0.001))))?;
             a.SetStopBehavior(AnimationStopBehavior::SetToFinalValue)?;
             v.StartAnimation(names[i], &a)?;
         }
@@ -165,6 +254,7 @@ impl Rack {
             add,
             faces: vec![],
             previous: None,
+            blend: None,
             controls: None,
             layout: full.clone(),
             closing: None,
@@ -186,7 +276,21 @@ impl Rack {
         Ok(rack)
     }
 
+    fn detach_blend(&mut self) -> Option<(Instant, f32)> {
+        let (since, amount, layers) = self.blend.take()?;
+        for layer in layers {
+            let _ = layer.Parent().and_then(|v| v.Children()).and_then(|c| c.Remove(&layer));
+        }
+        Some((since, amount))
+    }
+
+    #[cfg(test)]
+    pub fn blending(&self) -> usize {
+        self.blend.as_ref().map_or(0, |(_, _, v)| v.len())
+    }
+
     pub fn drop_previous(&mut self) {
+        self.detach_blend();
         self.previous = None;
     }
 
@@ -223,8 +327,12 @@ impl Rack {
             self.camera.SetTransformMatrix(Matrix4x4 { M11: 1., M22: 1., M33: 1., M44: 1., M31: -stage.w / (2. * d), M32: -stage.h / (2. * d), M34: -1. / d, ..Default::default() })?;
             // The sheets keep clear of the bar, what lies behind them covers the whole screen.
             let (w, h) = (cx.ctx.w, cx.ctx.h);
-            self.behind.paint(w, h, (480. / w).min(k), |p| fold::background(p, st, &f))?;
-            self.behind.stretch()?;
+            // A shared wallpaper fills the whole stage independently of its open sheet.
+            let same = !invalid && turn && self.art.get(f.open).is_some_and(|id| self.art.get(self.layout.open) == Some(id));
+            if !same || self.faces.is_empty() {
+                self.behind.paint(w, h, (480. / w).min(k), |p| fold::background(p, st, &f))?;
+                self.behind.stretch()?;
+            }
             self.behind.visual.SetSize(Vector2 { X: w * k, Y: h * k })?;
             self.behind.visual.SetOffset(Vector3 { X: -stage.x, Y: -stage.y, Z: 0. })?;
             self.art.clone_from(&st.desktops.art);
@@ -239,9 +347,9 @@ impl Rack {
             TURN
         };
         let kids = self.camera.Children()?;
-        let now = Instant::now();
         // Their order changes only with the open one: a pointer passing over them must not rebuild it.
         let restack = start || returning || turn || count_changed;
+        let last_blend = if restack || self.reduced { self.detach_blend() } else { None };
         let mut reuse = false;
         if restack {
             kids.RemoveAll()?;
@@ -292,14 +400,17 @@ impl Rack {
                 fade(&face.layer.visual, None, 1., Duration::ZERO, Duration::ZERO)?;
             }
             if let Some(l) = leaf.filter(|_| sides) {
-                face.label.paint(l.face.w, l.face.h, k, |p| fold::label(&Ui::new(p, st, cx.ctx), &f, l))?;
+                if invalid {
+                    face.empty_label = None;
+                }
+                face.paint_label(cx, &f, l)?;
                 // A reused label may still be fading from a previous turn.
                 if turn {
                     fade(&face.label.visual, None, 1., Duration::ZERO, Duration::ZERO)?;
                 }
                 // Let the outgoing sheet narrow before its label appears.
                 if !start && !self.reduced && self.layout.open == i {
-                    fade(&face.label.visual, Some(0.), 1., Duration::from_millis(95), Duration::from_millis(65))?;
+                    glide(&face.label.visual, h!("Opacity"), Some(0.), 1., Duration::from_millis(90), Duration::from_millis(190))?;
                 }
             }
             let over = st.desktops.hover == Some(i);
@@ -307,7 +418,42 @@ impl Rack {
                 let lift = if over && !self.reduced { -4. * k } else { 0. };
                 go(&face.label.visual, h!("Offset.Y"), None, lift, cx.motion.feedback(), Duration::ZERO)?;
             }
-            if geometry && !prepare {
+            if geometry && !prepare && restack {
+                kids.InsertAtTop(&face.layer.visual)?;
+            }
+        }
+        if turn && !start && !returning && !self.reduced && !invalid {
+            // A narrow sharp crop stretched across the old wide sheet would flash on the
+            // first frame. Fade its cached brush with the same hinge, below the new label.
+            if let Some((last, faces)) = &self.previous {
+                // Finish the extra wallpaper layers before the live tiles reach full size.
+                let duration = Duration::from_millis(96);
+                let now = Instant::now();
+                let amount = last_blend.filter(|_| reuse).map_or(1., |(since, initial)| {
+                    // A quick A-B-A exchanges the two brushes. Keep their visible weights.
+                    let p = (now.duration_since(since).as_secs_f32() / duration.as_secs_f32()).min(1.);
+                    1. - initial * (1. - p * p * (3. - 2. * p))
+                });
+                let mut layers = Vec::with_capacity(2);
+                for index in [last.open, f.open] {
+                    let Some(old) = faces.iter().find(|a| a.index == index) else { continue };
+                    let Some(face) = self.faces.iter().find(|a| a.index == index) else { continue };
+                    let layer = cx.gfx.compositor.CreateSpriteVisual()?;
+                    layer.SetBrush(&old.layer.visual.Brush()?)?;
+                    layer.SetSize(face.layer.visual.Size()?)?;
+                    glide(&layer, h!("Opacity"), Some(amount), 0., duration, Duration::ZERO)?;
+                    face.layer.visual.Children()?.InsertAtBottom(&layer)?;
+                    layers.push(layer);
+                }
+                self.blend = Some((now, amount, layers));
+            }
+        }
+        if geometry && !prepare {
+            // Painting a newly selected wallpaper can take a frame. Sample only after painting.
+            let now = Instant::now();
+            for face in &mut self.faces {
+                let i = face.index;
+                let Some(to) = pose(&f, i) else { continue };
                 if !restack && !paint && !self.reduced && face.paths.iter().zip(to).all(|(path, end)| path.target == end) {
                     continue;
                 }
@@ -315,9 +461,6 @@ impl Rack {
                     face.paths = pose(&self.full, i).unwrap_or(to).map(|v| Curve::travel((v, 0.), v, 0., 0.));
                 }
                 face.aim(to, f.stage.h, k, time, now)?;
-                if restack {
-                    kids.InsertAtTop(&face.layer.visual)?;
-                }
             }
         }
         self.hover = st.desktops.hover;
@@ -338,7 +481,7 @@ impl Rack {
     /// Each on its own. A fade of them all together makes the compositor draw the whole screen aside in every frame.
     fn light(&self, from: Option<f32>, to: f32, time: Duration, wait: Duration) -> Result<()> {
         for l in [&self.behind, &self.add].into_iter().chain(self.faces.iter().map(|f| &f.layer)) {
-            fade(&l.visual, from, to, time, wait)?;
+            glide(&l.visual, h!("Opacity"), from, to, time, wait)?;
         }
         Ok(())
     }
@@ -378,7 +521,7 @@ impl Rack {
                 }
             }
         }
-        let time = if self.reduced { time.min(Duration::from_millis(65)) } else { time };
+        let (wait, time) = if self.reduced { (Duration::ZERO, time.min(Duration::from_millis(65))) } else { (wait, time) };
         self.light(None, 0., time, wait)?;
         self.closing = Some(now + wait + time);
         Ok(())

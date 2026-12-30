@@ -3,7 +3,7 @@
 use smooth_platform::{taskbar, util};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
@@ -11,19 +11,41 @@ use windows::Win32::System::Threading::*;
 /// What a program that has panicked ends with.
 pub const PANIC: u32 = 101;
 
-fn spawn(how: &str, pid: u32) {
-    if let Ok(exe) = std::env::current_exe() {
-        // Its own process group, so closing a console does not take it along.
-        let _ = Command::new(exe).args([how, &pid.to_string()]).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
-    }
+fn spawn(how: &str, pid: u32) -> std::io::Result<std::process::Child> {
+    // Its own process group, so closing a console does not take it along.
+    Command::new(std::env::current_exe()?).args([how, &pid.to_string()]).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn()
 }
 pub fn start() {
-    spawn("--guard", std::process::id());
+    let _ = spawn("--guard", std::process::id());
+}
+
+/// The bar can paint while Windows starts the watchdog and builds the system tray.
+/// Only take over once the launcher has actually started the watchdog.
+pub fn on_logon(start: Instant, link: crate::jobs::Link) -> std::io::Result<()> {
+    std::thread::Builder::new().name("sign in".into()).spawn(move || {
+        let guarded = spawn("--guard", std::process::id()).and_then(|mut child| child.wait()).is_ok_and(|status| status.success());
+        if !guarded {
+            return;
+        }
+        let guard_ms = start.elapsed().as_millis();
+        while taskbar::explorer_bars().is_empty() {
+            let ms = if start.elapsed().as_secs() < 20 { 50 } else { 1000 };
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        let tray_ms = start.elapsed().as_millis();
+        if taskbar::hidden() {
+            taskbar::give_back(crate::PATIENCE);
+        }
+        link.send(crate::jobs::Msg::ShellReady { guard_ms, tray_ms });
+    })?;
+    Ok(())
 }
 /// The guard is started by a process that ends at once. That way it belongs to nobody, and
 /// "End process tree" in Task Manager does not reach it.
 pub fn detach(pid: u32) {
-    spawn("--watch", pid);
+    if spawn("--watch", pid).is_err() {
+        std::process::exit(1);
+    }
 }
 
 /// The guard itself.

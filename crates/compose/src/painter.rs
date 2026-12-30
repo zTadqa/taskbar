@@ -157,8 +157,8 @@ impl Shared {
         let full = match glyph {
             '\u{E992}'..='\u{E995}' | '\u{E74F}' => '\u{E995}',
             '\u{EB5E}' | '\u{E872}'..='\u{E874}' => '\u{E701}',
-            '\u{E850}'..='\u{E859}' => '\u{E83F}',
-            '\u{E85A}'..='\u{E862}' | '\u{E83E}' => '\u{EA93}',
+            // Anchor the battery case, excluding the bolt above its left corner.
+            '\u{E850}'..='\u{E862}' | '\u{E83E}' | '\u{EA93}' => '\u{E83F}',
             _ => glyph,
         };
         *self.ink.borrow_mut().entry(full).or_insert_with(|| {
@@ -588,7 +588,7 @@ impl<'a> Painter<'a> {
     /// A large picture covering `a`, as far as it shows through the rounded rectangle `through`. Only that much goes to the
     /// device, and none of it is kept for the next time.
     /// Out of focus it needs no better filter than the plainest.
-    pub fn image_part(&self, (w, h, bgra): (u32, u32, &[u8]), sharp: bool, a: Rect, through: Rect, radius: f32) {
+    pub fn image_part<'img>(&self, (w, h): (u32, u32), sharp: bool, a: Rect, through: Rect, radius: f32, crop: impl FnOnce([u32; 4]) -> Option<(u32, Cow<'img, [u8]>)>) -> bool {
         let k = (a.w / w as f32).max(a.h / h as f32);
         let to = a.center(w as f32 * k, h as f32 * k);
         // What lies just outside counts as well where it is made larger or smaller.
@@ -597,24 +597,32 @@ impl<'a> Painter<'a> {
         let (x, right) = cut(self.seen.x.max(through.x), self.seen.right().min(through.right()), to.x, w);
         let (y, bottom) = cut(self.seen.y.max(through.y), self.seen.bottom().min(through.bottom()), to.y, h);
         if x >= right || y >= bottom {
-            return;
+            return true;
+        }
+        let Some((pitch, pixels)) = crop([x, y, right, bottom]) else { return false };
+        let Some(pitch) = pitch.checked_mul(4) else { return false };
+        let row = u64::from(right - x) * 4;
+        if u64::from(pitch) < row || u64::from(bottom - y - 1) * u64::from(pitch) + row > pixels.len() as u64 {
+            return false;
         }
         unsafe {
-            let from = bgra[((y * w + x) * 4) as usize..].as_ptr();
+            let from = pixels.as_ptr();
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                 dpiX: 96.0,
                 dpiY: 96.0,
                 ..Default::default()
             };
-            let Ok(img) = self.dc.CreateBitmap(D2D_SIZE_U { width: right - x, height: bottom - y }, Some(from as _), w * 4, &props) else { return };
+            let Ok(img) = self.dc.CreateBitmap(D2D_SIZE_U { width: right - x, height: bottom - y }, Some(from as _), pitch, &props) else { return false };
             let how = if sharp { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC } else { D2D1_INTERPOLATION_MODE_LINEAR };
             let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: how };
             let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: to.x + x as f32 * k, M32: to.y + y as f32 * k };
             if let Ok(br) = self.dc.CreateBitmapBrush(&img, Some(&props), Some(&D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: m })) {
                 self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(through), radiusX: radius, radiusY: radius }, &br);
+                return true;
             }
         }
+        false
     }
     /// The whole image inside `a`, keeping its shape.
     pub fn image_fit(&self, b: &Bitmap, a: Rect, opacity: f32) {
@@ -766,6 +774,15 @@ impl Drop for Painter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn charging_bolt_does_not_move_the_battery_case() -> Result<()> {
+        let fonts = Gfx::fonts()?;
+        let case = fonts.icon_offset('\u{E83F}');
+        for glyph in ['\u{E85A}', '\u{E83E}', '\u{EA93}'] {
+            assert_eq!(fonts.icon_offset(glyph), case);
+        }
+        Ok(())
+    }
     #[test]
     fn screenshot_at_125_percent() -> Result<()> {
         use windows::Win32::System::WinRT::*;

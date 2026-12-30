@@ -144,6 +144,10 @@ Visual Studio C++ build tools, and run `cargo build --release`; the program is t
 it keeps: settings, notes, lists and the start with Windows. Settings, to-dos and the rest live in
 `%LOCALAPPDATA%\Smooth`; `config.toml` can be edited by hand.
 
+For builds from this branch, **Start with Windows** in Smooth's settings controls sign-in. The installed copy uses a Task Scheduler entry named
+`Smooth Logon` followed by your account ID. It runs only for you, with ordinary permissions, including on battery.
+If Windows refuses the task, Smooth keeps the usual startup entry. Switching the option off removes the entry.
+
 A computer without settings starts with the ones in [`default.toml`](crates/core/src/default.toml), the way the maker of this version
 uses it. Pinned apps that are not installed are left out. `smooth.exe --install` leaves settings from before as they are.
 
@@ -233,6 +237,8 @@ may be left out. For several accounts, give a list of these, or `{"accounts": [.
 
 [docs/DESIGN.md](docs/DESIGN.md) explains how it works and why. [CONTRIBUTING.md](CONTRIBUTING.md) says how to change it.
 The film and the banner above are code too: see [`film`](film).
+
+[Performance guide in Vietnamese](docs/PERFORMANCE.md) covers Win+Tab, peak memory, sign-in and update checks.
 
 ## Licence
 

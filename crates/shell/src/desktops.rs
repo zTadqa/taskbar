@@ -67,6 +67,7 @@ pub fn worker(link: &Link) -> Sender<(i32, i32, bool)> {
                         _ => Picture::File(d.wallpaper.clone()),
                     };
                     let mut id = DefaultHasher::new();
+                    b"SMA2".hash(&mut id); // version the on-disk desktop cache
                     picture.hash(&mut id);
                     if let Picture::File(path) = &picture {
                         written(path).hash(&mut id);
@@ -108,10 +109,50 @@ impl Desktops {
     pub fn name(&self, i: usize) -> String {
         self.list.get(i).map(|d| d.name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{} {}", tr("Desktop"), i + 1))
     }
-    pub fn image(&self, i: usize) -> Option<&Art> {
-        let id = self.art.get(i)?;
-        self.images.get(id)?.get_or_init(|| Art::open(*id)).as_ref()
+    // Each face owns the pixels copied by image_part. Share a mapped file
+    // across the whole paint, then release it before the next interaction.
+    // Keep failed lookups cached until the desktop reader has new artwork.
+    pub fn release_painted_images(&mut self) {
+        for slot in self.images.values_mut() {
+            if matches!(slot.get(), Some(Some(_))) {
+                slot.take();
+            }
+        }
     }
+
+    pub fn paint_image(&self, i: usize, sharp: bool, draw: impl FnOnce(&Art)) -> Option<()> {
+        let id = self.art.get(i)?;
+        let slot = self.images.get(id)?;
+        // A unique folded wallpaper is sampled once into its own surface. Avoid
+        // holding a whole mapped image for every narrow leaf until the idle trim.
+        if sharp && slot.get().is_none() && self.art.iter().filter(|x| *x == id).count() == 1 {
+            if let Some(art) = Art::open(*id) {
+                draw(&art);
+                return Some(());
+            }
+            let _ = slot.set(None);
+            return None;
+        }
+        slot.get_or_init(|| Art::open(*id)).as_ref().map(draw)
+    }
+}
+
+#[test]
+fn shared_wallpaper_lives_for_one_paint_and_failed_reads_stay_cached() {
+    let mut desks = Desktops::default();
+    desks.art.extend([1, 1, 2, 3]);
+    let pixel = [1u32.to_le_bytes(), 1u32.to_le_bytes(), [0, 0, 0, 255]].concat();
+    let art = Art::new(Box::new(pixel.repeat(3))).unwrap();
+    desks.images.insert(1, Some(art).into());
+    desks.images.insert(2, None.into());
+    desks.images.entry(3).or_default();
+    for i in 0..2 {
+        desks.paint_image(i, true, |a| assert_eq!(a.crop(helper::Look::Sharp, [0, 0, 1, 1]).unwrap().1.as_ref(), &pixel[8..])).unwrap();
+    }
+    desks.release_painted_images();
+    assert!(desks.images[&1].get().is_none());
+    assert!(matches!(desks.images[&2].get(), Some(None)));
+    assert!(desks.images[&3].get().is_none());
 }
 
 impl State {
@@ -127,6 +168,23 @@ impl State {
         };
         list.iter().map(|w| (w.hwnd, app(w))).collect()
     }
+    /// Win is down but Tab may never follow. Use the last snapshot without
+    /// changing focus, refreshing windows, or registering any DWM thumbnails.
+    pub fn with_fold_preview(&mut self, recent: &[isize], draw: impl FnOnce(&State)) {
+        let saved = (self.switch_mode, self.selected, self.field, self.desktops.shown, self.desktops.hover);
+        let old = std::mem::take(&mut self.switch);
+        self.switch_mode = SwitchMode::WinTab;
+        self.desktops.shown = self.desktops.at;
+        self.desktops.hover = None;
+        self.switch.extend_from_slice(recent);
+        self.switch.extend(self.wins.iter().map(|w| w.hwnd).filter(|h| !recent.contains(h)));
+        self.selected = usize::from(self.switch.len() > 1);
+        self.field = Some(Field::Filter);
+        draw(self);
+        self.switch = old;
+        (self.switch_mode, self.selected, self.field, self.desktops.shown, self.desktops.hover) = saved;
+    }
+
     pub fn desk_windows(&self, i: usize) -> &[Win] {
         if self.desktops.at == i {
             &self.wins

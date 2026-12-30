@@ -505,7 +505,7 @@ pub struct Page {
     body: Option<Body>,
     hover: Option<Frame>,
     tiles: Vec<SpriteVisual>,
-    footer: Option<SpriteVisual>,
+    fold_key: Option<u64>,
     glint: Option<(Frame, CompositionRadialGradientBrush, Rect)>,
     raised: Option<Raised>,
     focus: Option<Frame>,
@@ -520,6 +520,63 @@ pub struct Page {
     /// Follows the pointer, so it is not told where to be.
     pub held: Option<String>,
     pub out: Out,
+}
+
+// The sheet itself is on a separate layer. Its hit targets still extend
+// across the full page. Only the header, tiles and empty state need pixels.
+fn fold_ink_height(height: f32, tiles: &[Rect]) -> f32 {
+    let bottom = if tiles.is_empty() {
+        height / 2. + 56. // centred message and optional next-result button
+    } else {
+        tiles.iter().map(|t| t.bottom()).fold(0., f32::max) + 2.
+    };
+    height.min(bottom.max(96.))
+}
+
+// Store the first row directly below the header. Integer physical pixels
+// keep the antialiased edges in the same place at fractional scales.
+fn fold_gap(tiles: &[Rect], scale: f32) -> f32 {
+    let top = tiles.iter().map(|t| t.y).reduce(f32::min).unwrap_or(0.);
+    ((top * scale).floor() - (96. * scale).ceil() - 2.).max(0.)
+}
+
+#[test]
+fn fold_tiles_skip_only_the_empty_rows() {
+    assert_eq!(fold_gap(&[], 1.25), 0.);
+    assert_eq!(fold_gap(&[rect(0., 210.75, 390., 250.), rect(0., 180.5, 400., 320.)], 1.25), 103.);
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        for count in [1, 2, 3, 4, 5, 8, 24] {
+            let page = rect(0., 0., 1032. / scale, 1008. / scale);
+            let grid = smooth_core::fold::grid(page, &vec![1.6; count], true, false);
+            let gap = fold_gap(&grid.tiles, scale);
+            assert_eq!(gap.fract(), 0.);
+            if count <= 2 {
+                assert!(gap > 0.);
+            }
+            let height = fold_ink_height(page.h, &grid.tiles) - gap / scale;
+            for t in grid.tiles {
+                assert!(gap == 0. || (t.y * scale).floor() - gap >= (96. * scale).ceil() + 2.);
+                assert!((t.bottom() * scale).ceil() - gap <= (height * scale).ceil());
+            }
+        }
+    }
+}
+
+#[test]
+fn fold_ink_keeps_the_header_last_tile_and_empty_state() {
+    assert_eq!(fold_ink_height(800., &[]), 456.);
+    assert_eq!(fold_ink_height(72., &[]), 72.);
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        for count in [1, 2, 3, 4, 5, 6, 24] {
+            let page = rect(0., 0., 1032. / scale, 1008. / scale);
+            for search in [false, true] {
+                let grid = smooth_core::fold::grid(page, &vec![1.6; count], true, search);
+                let ink = fold_ink_height(page.h, &grid.tiles);
+                assert!(ink >= 96. && ink < page.h);
+                assert!(grid.tiles.iter().all(|t| (t.bottom() * scale).ceil() <= (ink * scale).ceil()));
+            }
+        }
+    }
 }
 
 impl Page {
@@ -546,7 +603,7 @@ impl Page {
             body: None,
             hover: None,
             tiles: vec![],
-            footer: None,
+            fold_key: None,
             glint: None,
             raised: None,
             focus: None,
@@ -617,7 +674,37 @@ impl Page {
 
     /// `at`: the glass' target in units of the interface. `swap`: another list under the same
     /// chrome, so the list cross-fades and starts at its top, however alike the two lists are.
+    /// Cache only an unfiltered local desktop. A title or icon can change
+    /// while the chooser is hidden even when all window handles stay the same.
+    fn fold_key(st: &State, motion: Motion) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let d = &st.desktops;
+        if st.switch_mode != crate::state::SwitchMode::WinTab || !d.here() || d.renaming.is_some() || st.field == Some(Field::DeskName) || !st.draft(Field::Filter).is_empty() || st.switch.is_empty() {
+            return None;
+        }
+        let mut key = DefaultHasher::new();
+        (d.at, &d.art, st.field == Some(Field::Filter), st.pal.dark, motion.reduced).hash(&mut key);
+        for desktop in &d.list {
+            (desktop.id, &desktop.name).hash(&mut key);
+        }
+        st.switch.hash(&mut key);
+        for w in &st.wins {
+            let name = st.switch_icon(w);
+            (w.hwnd, w.pid, &w.title, w.size, w.minimized, name, st.icon(name).as_ref().map(Rc::as_ptr)).hash(&mut key);
+        }
+        Some(key.finish())
+    }
+
+    pub fn reopen_fold(&self, st: &State, motion: Motion, dirty: u32) -> u32 {
+        if dirty & views::topic::ICONS == 0 && self.can_wait() && !self.chrome.stale() && self.fold_key.is_some() && self.fold_key == Self::fold_key(st, motion) {
+            views::topic::VIEW
+        } else {
+            views::topic::ALL
+        }
+    }
+
     fn paint(&mut self, cx: &Cx, w: &What, at: Rect, swap: bool) -> Result<()> {
+        self.fold_key = if *w == What::Switcher { Self::fold_key(cx.st, cx.motion) } else { None };
         let k = cx.scale;
         let at = views::page(w, at);
         let p = px(at, k);
@@ -640,18 +727,35 @@ impl Page {
         }
         let mut out = Out::default();
         let mut buttons = vec![];
-        self.chrome.paint(at.w, at.h, k, |p| {
+        let fold = *w == What::Switcher && cx.st.switch_mode == crate::state::SwitchMode::WinTab;
+        let grid = fold.then(|| views::switcher::grid(cx.st, cx.ctx));
+        let gap = grid.as_ref().map_or(0., |g| {
+            if g.tiles.is_empty() && cx.st.draft(Field::Filter).is_empty() {
+                // Only the centred empty message sits below the title.
+                fold_gap(&[rect(0., at.h * 0.5 - 56., at.w, 112.)], k)
+            } else {
+                fold_gap(&g.tiles, k)
+            }
+        });
+        let height = grid.as_ref().map_or(at.h, |g| fold_ink_height(at.h, &g.tiles) - gap / k);
+        let draw = |p: &mut smooth_compose::Painter| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
             ui.live = moving(w, Moving::Under);
-            let fold = *w == What::Switcher && cx.st.switch_mode == crate::state::SwitchMode::WinTab;
             ui.ink = (!cx.motion.reduced && !fold).then(Default::default);
             if *w == What::Switcher {
-                views::switcher::paint(&mut ui, true);
+                views::switcher::paint(&mut ui, true, grid, gap / k);
             } else {
                 views::draw(&mut ui, w);
             }
             buttons = Button::collect(&mut ui, w, rect(0., 0., at.w, at.h));
             out = ui.out;
+        };
+        self.chrome.paint(at.w, height, k, |p| {
+            if height < at.h {
+                p.inner(rect(0., 0., at.w, at.h), draw);
+            } else {
+                draw(p);
+            }
         })?;
         self.icons.show(cx, &self.chrome.visual, buttons, k, None)?;
         // An icon that appeared during the entrance also belongs to its row.
@@ -665,13 +769,17 @@ impl Page {
         }
         self.out = out;
         if *w == What::Switcher {
-            self.tile_slices(cx)?;
+            self.tile_slices(cx, gap)?;
         }
         arrange(cx, &mut self.plates, &self.out.plates, resized)?;
         if self.out.chosen.is_some() && self.raised.is_none() {
             self.raised = Some(Raised::new(cx, &self.root)?);
         }
         if let Some(x) = &mut self.raised {
+            if *w == What::Switcher && cx.st.switch_mode == crate::state::SwitchMode::WinTab && x.at.is_none() {
+                // The incoming page already animates the caption and picture as a pair.
+                x.rise = false;
+            }
             x.show(cx, w, self.out.chosen.map(|c| c.0), (at.w, at.h), |ui| views::draw(ui, w))?;
         }
         self.parts(cx)?;
@@ -729,22 +837,26 @@ impl Page {
 
     /// Keep the filter on the original visual and show each tile from the same surface.
     /// Round outwards so the antialiased edge survives fractional screen scales.
-    fn tile_slices(&mut self, cx: &Cx) -> Result<()> {
+    fn tile_slices(&mut self, cx: &Cx, gap: f32) -> Result<()> {
         let kids = self.chrome.visual.Children()?;
         for tile in self.tiles.drain(..) {
             kids.Remove(&tile)?;
         }
-        if let Some(v) = self.footer.take() {
-            kids.Remove(&v)?;
+        if gap > 0. && cx.st.switch.is_empty() {
+            let size = self.chrome.visual.Size()?;
+            let y = (96. * cx.scale).ceil();
+            let message = slice(cx.gfx, &self.chrome, rect(0., y, size.X, size.Y - y))?;
+            message.SetOffset(Vector3 { X: 0., Y: y + gap, Z: 0. })?;
+            self.chrome.visual.SetSize(Vector2 { X: size.X, Y: y })?;
+            kids.InsertAtBottom(&message)?;
+            self.tiles.push(message);
+            return Ok(());
         }
         let Some((chosen, _)) = self.out.chosen else { return Ok(()) };
         let fold = cx.st.switch_mode == crate::state::SwitchMode::WinTab;
         if fold {
             let h = self.size.h;
             let band = (82. * cx.scale).min(h * 82. / 360.).floor();
-            let foot = slice(cx.gfx, &self.chrome, rect(0., h - band, self.size.w, band))?;
-            kids.InsertAtBottom(&foot)?;
-            self.footer = Some(foot);
             self.chrome.visual.SetSize(Vector2 { X: self.size.w, Y: (band * 92. / 82.).floor() })?;
         }
         for spot in &self.out.spots {
@@ -757,7 +869,10 @@ impl Page {
             if !fold && self.tiles.is_empty() {
                 self.chrome.visual.SetSize(Vector2 { X: self.chrome.visual.Size()?.X, Y: y })?;
             }
-            let tile = slice(cx.gfx, &self.chrome, rect(x, y, r.right().ceil() - x, r.bottom().ceil() - y))?;
+            let tile = slice(cx.gfx, &self.chrome, rect(x, y - gap, r.right().ceil() - x, r.bottom().ceil() - y))?;
+            if gap > 0. {
+                tile.SetOffset(Vector3 { X: x, Y: y, Z: 0. })?;
+            }
             if fold {
                 crate::rack::shadow(&tile, cx.scale, 17., 7., smooth_core::color::rgb(0x020618).alpha(0.46))?;
             }
@@ -816,18 +931,15 @@ impl Page {
         for (i, (&hwnd, tile)) in st.switch.iter().zip(&self.tiles).enumerate() {
             let v = if i == st.selected { self.raised.as_ref().map_or(tile, |r| &r.layers[0].visual) } else { tile };
             let minimized = st.switch_windows().iter().any(|w| w.hwnd == hwnd && w.minimized);
-            let (delay, time) = if turn {
-                (smooth_motion::lift::stagger(i), smooth_motion::lift::RISE)
-            } else if minimized {
-                (0.06, 0.18)
-            } else {
-                (0.08, 0.12)
-            };
-            let wait = Duration::from_secs_f32(delay);
-            fade(v, Some(0.), 1., Duration::from_secs_f32(time), wait)?;
             if turn || minimized {
+                let (delay, distance) = if turn { (smooth_motion::lift::stagger(i), smooth_motion::lift::RISE_PX) } else { (0.06, 14.) };
+                let time = Duration::from_secs_f32(if turn { smooth_motion::lift::RISE } else { smooth_motion::lift::OPEN - delay });
+                let wait = Duration::from_secs_f32(delay);
                 let y = v.Offset()?.Y;
-                go(v, h!("Offset.Y"), Some(y + if turn { 16. } else { 14. } * k), y, Some(Spring::new(36., 1.)), wait)?;
+                crate::rack::glide(v, h!("Opacity"), Some(0.), 1., time, wait)?;
+                crate::rack::glide(v, h!("Offset.Y"), Some(y + distance * k), y, time, wait)?;
+            } else {
+                fade(v, Some(0.), 1., Duration::from_millis(120), Duration::from_millis(80))?;
             }
         }
         Ok(())

@@ -100,9 +100,12 @@ fn desktop_pictures_must_be_whole() {
     let p = |w: u32, h: u32, n| Pixels { w, h, bgra: vec![n; (w * h * 4) as usize] };
     let b = pack(&(p(3, 2, 1), p(2, 2, 2), p(1, 1, 3)));
     let art = Art::new(Box::new(b.clone())).unwrap();
-    assert_eq!(art.picture(Look::Sharp), (3, 2, &[1; 24][..]));
-    assert_eq!(art.picture(Look::Clear), (2, 2, &[2; 16][..]));
-    assert_eq!(art.picture(Look::Soft), (1, 1, &[3; 4][..]));
+    assert_eq!(art.size(Look::Sharp), (3, 2));
+    assert_eq!(art.crop(Look::Sharp, [0, 0, 3, 2]).unwrap().1.as_ref(), &[1; 24]);
+    assert_eq!(art.size(Look::Clear), (2, 2));
+    assert_eq!(art.crop(Look::Clear, [0, 0, 2, 2]).unwrap().1.as_ref(), &[2; 16]);
+    assert_eq!(art.size(Look::Soft), (1, 1));
+    assert_eq!(art.crop(Look::Soft, [0, 0, 1, 1]).unwrap().1.as_ref(), &[3; 4]);
     for n in 0..b.len() {
         assert!(Art::new(Box::new(b[..n].to_vec())).is_none(), "accepted {n} bytes");
     }
@@ -221,4 +224,34 @@ fn killing_a_busy_helper_answers_each_request_once() {
     tx.send(Event::Stop(channel().0)).unwrap();
     worker.join().unwrap();
     assert!(LOCAL.load(Relaxed));
+}
+
+#[test]
+fn desktop_bands_keep_every_pixel_and_crop_across_seams() {
+    let mut seed = 1u32;
+    let make = |w: u32, h: u32| Pixels { w, h, bgra: vec![99; (w * h * 4) as usize] };
+    let mut sharp = make(217, 91);
+    for row in sharp.bgra.chunks_exact_mut(sharp.w as usize * 4) {
+        for byte in &mut row[96 * 4..] {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (seed >> 24) as u8;
+        }
+    }
+    let images = (sharp, make(101, 64), make(50, 32));
+    let data = pack(&images);
+    assert!(data.len() < images.0.bgra.len());
+    assert!(Art::new(Box::new(data[..data.len() - 1].to_vec())).is_none());
+    let art = Art::new(Box::new(data)).unwrap();
+    for [x, y, r, b] in [[0, 0, 217, 91], [3, 20, 68, 82], [92, 0, 150, 91], [97, 1, 159, 75], [192, 90, 217, 91], [95, 20, 193, 91]] {
+        let (pitch, crop) = art.crop(Look::Sharp, [x, y, r, b]).unwrap();
+        for j in 0..b - y {
+            let start = (((j + y) * 217 + x) * 4) as usize;
+            let row = (j * pitch * 4) as usize;
+            let bytes = ((r - x) * 4) as usize;
+            assert_eq!(&crop[row..row + bytes], &images.0.bgra[start..start + bytes]);
+        }
+    }
+    assert!(art.crop(Look::Sharp, [0, 0, 218, 91]).is_none());
+    assert_eq!(art.crop(Look::Clear, [0, 0, 101, 64]).unwrap().1.as_ref(), &images.1.bgra);
+    assert_eq!(art.crop(Look::Soft, [0, 0, 50, 32]).unwrap().1.as_ref(), &images.2.bgra);
 }

@@ -69,6 +69,7 @@ pub enum Tick {
     Reveal,
     /// Has the pointer rested long enough where the button is?
     Button,
+    Flyout,
     /// Is the window on the pointer still wanted there?
     Haul,
     /// Icons of what is being started hop again.
@@ -176,6 +177,8 @@ pub struct Services {
 /// How it was started.
 #[derive(Clone, Copy, Default)]
 pub struct Run {
+    /// Present only until the watchdog and Explorer are ready to hand over the tray.
+    pub logon: Option<Instant>,
     /// Beside the Windows taskbar: no keys taken, nothing hidden.
     pub trial: bool,
     /// Never take the keyboard; for automatic checks.
@@ -189,6 +192,7 @@ pub struct App {
     pub st: State,
     pub motion: Motion,
     pub run: Run,
+    first_paint_ms: u128,
     pub link: Link,
     rx: Receiver<Msg>,
     host: isize,
@@ -329,9 +333,17 @@ impl App {
         let fresh = !file("config.toml").exists();
         let cfg = Config::load(&file("config.toml"));
         let look = util::system_look();
+        if run.logon.is_some() {
+            smooth_core::i18n::set_polish(look.polish);
+        }
         win::register()?;
         let host = win::host()?;
         let (link, rx) = Link::new(host);
+        if let Some(start) = run.logon {
+            // Messages are consumed after the first settle and Windows message pump.
+            link.send(Msg::FirstPaint);
+            crate::guard::on_logon(start, link.clone())?;
+        }
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
@@ -342,7 +354,6 @@ impl App {
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
-        st.autostart = crate::install::autostart();
         let to = Services {
             desktops: crate::desktops::worker(&link),
             audio: audio::start(link.post(Msg::Sound)),
@@ -413,6 +424,7 @@ impl App {
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
             failed: 0,
+            first_paint_ms: 0,
             tray_click: None,
             starting: vec![],
             switch_all: vec![],
@@ -435,29 +447,40 @@ impl App {
         a.tidy();
         a.spare = a.strained();
         a.look();
-        a.windows();
-        a.build()?;
-        a.take_over();
-        // Everything else arrives while the bar is already there.
-        wins::watch(a.link.post(Msg::Windows));
-        os::privacy::watch(a.link.post(Msg::InUse));
-        let _ = a.to.discord.send(a.st.cfg.alerts.discord.watched().to_vec());
-        os::apps::watch(a.link.post(|()| Msg::AppsChanged));
-        let report = a.link.post(Msg::Cleaner);
-        util::thread("memory task", move || report(os::clean_task::installed()));
-        a.refresh_apps();
-        a.wallpaper();
-        os::wallpaper::watch(a.link.post(|()| Msg::WallpaperChanged));
-        a.power();
-        let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
-            a.at(t, now);
+        if run.logon.is_some() {
+            // Draw pins now. Enumerating unrelated windows can block on their owners.
+            a.arrange_windows(Vec::new());
+        } else {
+            a.windows();
         }
-        a.arrived();
-        if !a.st.cfg.general.welcomed && !run.hands_off {
-            a.open(What::Welcome(0), None, None);
+        a.build()?;
+        if run.logon.is_none() {
+            a.take_over();
+            a.finish_start();
         }
         Ok(a)
+    }
+
+    fn finish_start(&mut self) {
+        wins::watch(self.link.post(Msg::Windows));
+        os::privacy::watch(self.link.post(Msg::InUse));
+        let _ = self.to.discord.send(self.st.cfg.alerts.discord.watched().to_vec());
+        os::apps::watch(self.link.post(|()| Msg::AppsChanged));
+        let report = self.link.post(Msg::Cleaner);
+        util::thread("memory task", move || report(os::clean_task::installed()));
+        self.refresh_apps();
+        self.wallpaper();
+        os::wallpaper::watch(self.link.post(|()| Msg::WallpaperChanged));
+        self.power();
+        let now = Instant::now();
+        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
+            self.at(t, now);
+        }
+        self.arrived();
+        if !self.st.cfg.general.welcomed && !self.run.hands_off {
+            self.st.autostart = crate::install::autostart();
+            self.open(What::Welcome(0), None, None);
+        }
     }
 
     // Time.
@@ -578,12 +601,18 @@ impl App {
         for s in &mut self.screens {
             failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
         }
+        if dirty & topic::BUTTON != 0 && self.screens.iter().any(|s| s.button_lift > 0.0) {
+            self.after(Tick::Flyout, 350);
+        }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
         if failed && self.gfx.recover() {
             self.restyle();
             for s in &mut self.screens {
                 let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
             }
+        }
+        if self.st.switch_mode == SwitchMode::WinTab {
+            self.st.desktops.release_painted_images();
         }
         let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.take_off();
@@ -748,7 +777,11 @@ impl App {
                 self.look_around();
                 self.after(Tick::Look, 2000);
             }
-            Tick::Cover => taskbar::cover(),
+            Tick::Cover => {
+                if self.run.logon.is_none() {
+                    taskbar::cover();
+                }
+            }
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
                 if self.soft {
@@ -762,6 +795,7 @@ impl App {
                 }
             }
             Tick::Button => self.edge_button(false),
+            Tick::Flyout => self.dirty |= topic::BUTTON,
             Tick::Hop => self.hop(),
             Tick::Switcher => self.open_switcher(),
             Tick::Peek => self.peek(),
@@ -846,7 +880,10 @@ impl App {
             Tick::Fold => {
                 let here = self.here();
                 if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == here && s.ready.is_none()).filter(|_| self.shown.panel.is_none()) {
-                    s.prepare_fold(&self.st, self.motion);
+                    if self.st.switch_mode == SwitchMode::Idle && self.st.cfg.general.win_tab {
+                        self.st.with_fold_preview(&self.recent, |st| s.prepare_fold(st, self.motion));
+                        self.st.desktops.release_painted_images();
+                    }
                 }
             }
             Tick::Trim => {
@@ -949,7 +986,7 @@ impl App {
             Ev::Power => self.power(),
             Ev::Explorer => {
                 // A new taskbar knows nothing about the old one, nor about our strips.
-                if !self.run.trial {
+                if !self.run.trial && self.run.logon.is_none() {
                     taskbar::cover_again();
                 }
                 for s in &mut self.screens {
@@ -1105,8 +1142,13 @@ impl App {
                 // While a slider is being dragged it knows better.
                 let mine = matches!(&self.grab, crate::input::Grab::Slide(Slide::Volume | Slide::App(_), ..));
                 if !mine && st.sound != s {
+                    let changed = st.sound.volume != s.volume || st.sound.muted != s.muted;
                     st.sound = s;
                     self.dirty |= topic::SOUND;
+                    if changed && !st.cfg.general.media_keys && self.screens.iter().any(|s| s.button == Some(Button::Up)) {
+                        // Windows can create the flyout just after delivering the audio change.
+                        self.after(Tick::Flyout, 120);
+                    }
                 }
             }
             Msg::Net(n) => {
@@ -1127,6 +1169,12 @@ impl App {
                 self.dirty |= topic::PRIVACY;
             }
             Msg::Notes(e) => self.notes(e),
+            Msg::Autostart(previous, enabled) => {
+                if st.autostart == previous && previous != enabled {
+                    st.autostart = enabled;
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Msg::Servers(v) => {
                 st.servers = v;
                 self.dirty |= topic::NOTES;
@@ -1153,10 +1201,30 @@ impl App {
             }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Taskbar) => {
-                if !self.run.trial {
+                if !self.run.trial && self.run.logon.is_none() {
                     taskbar::cover();
                     // The hook coalesces rapid shows. Check again after the last one we heard of.
                     self.later(Tick::Cover, 300);
+                }
+            }
+            Msg::FirstPaint => {
+                if let Some(start) = self.run.logon {
+                    self.first_paint_ms = start.elapsed().as_millis();
+                    self.after(Tick::Windows, 1);
+                    self.finish_start();
+                }
+            }
+            Msg::ShellReady { guard_ms, tray_ms } => {
+                if let Some(start) = self.run.logon.take() {
+                    let ready_ms = start.elapsed().as_millis();
+                    if self.failed < GIVE_BACK && !self.quit {
+                        self.take_over();
+                    }
+                    let paint_ms = self.first_paint_ms;
+                    util::thread("sign-in timing", move || {
+                        let pid = std::process::id();
+                        let _ = std::fs::write(file("logon.txt"), format!("pid={pid} paint_ms={paint_ms} guard_ms={guard_ms} tray_ms={tray_ms} ready_ms={ready_ms}\n"));
+                    });
                 }
             }
             Msg::Cleaner(installed) => {
@@ -1525,6 +1593,9 @@ impl App {
 
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
+        if self.run.logon.is_some() {
+            return;
+        }
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         keys::WIN.store(on && g.win_key, Relaxed);
@@ -1558,7 +1629,7 @@ impl App {
     fn reserve(&mut self) {
         let c = &self.st.cfg;
         wins::FOLLOW.store(matches!(c.bar.hide, Hide::Covered | Hide::Button), Relaxed);
-        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
+        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial && self.run.logon.is_none();
         for s in &mut self.screens {
             s.reserve(&self.st, on);
         }
@@ -1601,7 +1672,10 @@ impl App {
 
     /// Read the list of windows and match them with apps.
     pub fn windows(&mut self) {
-        let list = self.lister.list();
+        self.arrange_windows(self.lister.list());
+    }
+
+    fn arrange_windows(&mut self, list: Vec<wins::Win>) {
         let st = &mut self.st;
         let owner = st.owners(&list);
         let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
@@ -2173,10 +2247,13 @@ impl App {
                 for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
-                self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
-                let post = self.link.post(Msg::Servers);
-                util::thread("servers", move || post(os::discord::servers()));
+                let previous = self.st.autostart;
+                let link = self.link.clone();
+                util::thread("servers", move || {
+                    link.send(Msg::Autostart(previous, crate::install::autostart()));
+                    link.send(Msg::Servers(os::discord::servers()));
+                });
             }
             _ => {}
         }

@@ -30,15 +30,21 @@ cargo test --workspace
   one more such file.
 - New dependencies need a reason. There are few on purpose.
 
+## Performance and update safety
+
+[Performance checks](docs/PERFORMANCE.md) cover the before/after comparison, idle CPU and memory, handover and post-update verification.
+Run `pwsh -File tools/perf.ps1 -SelfTest` to check the comparison itself. A single pair is for diagnosis only.
+
 ## Making a release
 
 1. Write a section `## x.y.z` at the top of [CHANGELOG.md](CHANGELOG.md). It is the text of the release and what people read before they update.
    Use headings, lists and plain sentences; the program shows nothing else.
 2. Set the same version in `Cargo.toml`, and run `cargo check` so that `Cargo.lock` follows.
-3. Commit, then `git tag vx.y.z` and `git push origin main vx.y.z`.
+3. Build the release and run the three-pair [performance check](docs/PERFORMANCE.md). Stop on failure or incomplete evidence.
+4. Commit, then `git tag vx.y.z` and `git push origin main vx.y.z`.
 
-[The workflow](.github/workflows/release.yml) compares the three, tests, builds and publishes. Every copy of Smooth offers the new version within six hours,
-so try the build before the tag. To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
+This fork publishes installers separately. Pushing source to `main` leaves the current installer unchanged.
+Before publishing a release, verify the installer, its SHA-256 and the update path using a separate test profile.
 
 ## Reporting a problem
 

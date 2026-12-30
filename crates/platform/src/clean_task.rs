@@ -38,11 +38,11 @@ fn directory() -> Result<PathBuf> {
     Ok(PathBuf::from(base).join("Smooth"))
 }
 
-fn local_path(base: &str) -> bool {
+pub(crate) fn local_path(base: &str) -> bool {
     matches!(base.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]) && !base.contains(['%', '\0']) && !base.contains("$(")
 }
 
-fn scheduler<T>(f: impl FnOnce(ITaskService, ITaskFolder) -> Result<T>) -> Result<T> {
+pub(crate) fn scheduler<T>(f: impl FnOnce(ITaskService, ITaskFolder) -> Result<T>) -> Result<T> {
     unsafe {
         let init = CoInitializeEx(None, COINIT_MULTITHREADED);
         if init != RPC_E_CHANGED_MODE {

@@ -24,12 +24,18 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
 pub enum Msg {
+    FirstPaint,
+    ShellReady {
+        guard_ms: u128,
+        tray_ms: u128,
+    },
     Desktops(crate::desktops::Snapshot),
     Arrived(Arc<AtomicBool>, Option<crate::desktops::Landing>),
     /// Whether a window went to another desktop.
     Sent(bool),
     Key(os::keys::Key),
     Cleaner(bool),
+    Autostart(bool, bool),
     /// What was to be written to disk was, or could not be.
     Saved,
     /// Did the screen keep up while a panel opened?

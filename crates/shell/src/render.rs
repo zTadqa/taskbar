@@ -954,9 +954,44 @@ fn folding_sheets_keep_only_the_shown_windows_and_reverse_without_a_window() -> 
     let mut st = demo(true, None, None);
     desktops::sample(&gfx, &mut st, 4)?;
     let local = st.wins.clone();
+    // Reopening a clean sheet must not paint all the controls again.
+    {
+        let motion = smooth_motion::Motion::default();
+        let rect = views::fold::layout(&st, ctx, false).sheet;
+        let mut sheet = {
+            let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale, lens: &lens };
+            Surface::new(&cx, &style, (1920., 1200.), &What::Switcher, rect, (0.5, 0.5))?
+        };
+        assert_eq!(sheet.page.reopen_fold(&st, motion, views::topic::VIEW), views::topic::VIEW);
+        assert_eq!(sheet.page.reopen_fold(&st, motion, views::topic::ICONS), views::topic::ALL);
+        let before = gfx.work.get().0;
+        let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale, lens: &lens };
+        sheet.update(&cx, &What::Switcher, rect, views::topic::VIEW, None)?;
+        assert_eq!(gfx.work.get().0, before);
+        st.wins[0].title.push('!');
+        assert_eq!(sheet.page.reopen_fold(&st, motion, views::topic::VIEW), views::topic::ALL);
+        st.wins[0].title.pop();
+        st.desktops.shown = 2;
+        assert_eq!(sheet.page.reopen_fold(&st, motion, views::topic::VIEW), views::topic::ALL);
+        st.desktops.shown = 1;
+    }
     crate::win::register()?;
     let monitor = smooth_platform::util::Monitor { id: 1, x: 0, y: 0, w: 1920, h: 1200, scale, name: String::new(), primary: true };
     let mut overlay = crate::overlay::Overlay::new(&gfx, &st, &monitor)?;
+    let original = (st.switch_mode, st.selected, st.field, st.desktops.shown, st.desktops.hover, st.switch.clone());
+    let first = local[1].hwnd;
+    st.with_fold_preview(&[first], |preview| {
+        assert_eq!(preview.switch[0], first);
+        assert_eq!(preview.switch.len(), local.len());
+        assert_eq!(preview.selected, 1);
+        assert_eq!(preview.field, Some(Field::Filter));
+        let motion = smooth_motion::Motion::default();
+        overlay.prepare_fold(preview, motion);
+        let controls = overlay.ready.as_ref().unwrap().controls.as_ref().unwrap();
+        assert_eq!(controls.page.reopen_fold(preview, motion, views::topic::VIEW), views::topic::VIEW);
+    });
+    assert_eq!((st.switch_mode, st.selected, st.field, st.desktops.shown, st.desktops.hover, st.switch.clone()), original);
+    overlay.ready = None;
     for reduced in [false, true] {
         use crate::overlay::Over;
         let motion = smooth_motion::Motion { reduced, ..Default::default() };
@@ -983,7 +1018,11 @@ fn folding_sheets_keep_only_the_shown_windows_and_reverse_without_a_window() -> 
             let returning = !start && rack.layout.open == 2 && i == 1;
             let before = gfx.work.get().0;
             rack.place(&cx, views::topic::EDIT, start, false)?;
+            if reduced {
+                assert_eq!(rack.blending(), 0);
+            }
             if returning {
+                assert_eq!(rack.blending(), if reduced { 0 } else { 2 });
                 // The backdrop and three labels can change. None of the four wallpapers need repainting.
                 assert!(gfx.work.get().0 - before <= 4);
             }
@@ -1025,9 +1064,22 @@ fn folding_sheets_keep_only_the_shown_windows_and_reverse_without_a_window() -> 
                 rack.place(&cx, views::topic::VIEW, false, false)?;
                 assert!(rack.closing.is_none());
                 rack.begin_open(scale)?;
-                rack.close(scale, true, Duration::ZERO, Duration::from_millis(210))?;
+                rack.close(scale, true, Duration::ZERO, Duration::from_secs_f32(smooth_motion::lift::CLOSE))?;
                 rack.place(&cx, views::topic::VIEW, true, false)?;
                 assert!(rack.closing.is_none());
+            } else if returning {
+                // Activate a preview before its rise completes, then re-open without a pause.
+                let started = std::time::Instant::now();
+                rack.close(scale, true, Duration::from_millis(170), Duration::from_millis(95))?;
+                let remaining = rack.closing.unwrap().saturating_duration_since(started);
+                if reduced {
+                    assert!(remaining < Duration::from_millis(170));
+                } else {
+                    assert!(remaining >= Duration::from_secs_f32(smooth_motion::lift::CLOSE));
+                }
+                rack.place(&cx, views::topic::VIEW, true, false)?;
+                assert!(rack.closing.is_none());
+                assert_eq!(rack.blending(), 0);
             }
         }
     }
@@ -1047,6 +1099,36 @@ fn folding_sheets_keep_only_the_shown_windows_and_reverse_without_a_window() -> 
     st.desktops.shown = 2;
     st.switch_mode = SwitchMode::AltTab;
     assert_eq!(st.switch_windows(), local);
+
+    // One wallpaper, empty neighbouring desktops. Reversing a turn can
+    // reuse the entire rack until one of the visible names changes.
+    st.switch_mode = SwitchMode::WinTab;
+    st.drafts.remove(&Field::Filter);
+    st.desktops.art.fill(1);
+    for d in &mut st.desktops.list {
+        d.windows.clear();
+    }
+    st.wins.clear();
+    st.desktops.shown = 1;
+    let mut rack = Rack::prepare(&Cx { gfx: &gfx, st: &st, motion: Default::default(), ctx, scale, lens: &lens })?;
+    for (i, rename) in [(1, false), (2, false), (1, false), (2, true)] {
+        st.desktops.shown = i;
+        if rename {
+            st.desktops.list[0].name.push('!');
+        }
+        let before = gfx.work.get().0;
+        let cx = Cx { gfx: &gfx, st: &st, motion: Default::default(), ctx, scale, lens: &lens };
+        let opening = rack.layout.open == i;
+        rack.place(&cx, views::topic::VIEW, opening, false)?;
+        if !opening && (i == 1 || rename) {
+            assert_eq!(gfx.work.get().0 - before, if rename { 1 } else { 0 });
+        }
+        let r = rack.layout.sheet;
+        let s = Surface::new(&cx, &style, (1920., 1200.), &What::Switcher, r, (0.5, 0.5))?;
+        let index = s.page.hit(r.w / 2., r.h / 2.).unwrap();
+        assert!(matches!(s.page.spot(index).unwrap().act, Act::GoDesktop));
+        assert!(s.page.out.thumbs.is_empty());
+    }
     Ok(())
 }
 
